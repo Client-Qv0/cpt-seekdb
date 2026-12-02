@@ -1,26 +1,26 @@
 # 数据库、多模态检索与派生数据的一致性
 
-数据库确定一条记录何时提交、对谁可见。向量数据库进一步要定义候选集合、相似度和搜索误差。把向量用于图文检索以后，系统还得维护向量、索引和源数据之间的版本关系。我们从这三个问题出发，结合 MiniVectorDB 加赛中的故障注入和 TopK 实测，再通过并发排班、文档检索和模型升级考察这些机制的适用边界。商品搜图和 Agent 长期记忆分别用于说明跨模态匹配与事实版本维护。
+数据库决定记录何时提交、对谁可见。向量检索还要定义候选集合、相似度和搜索误差。图文检索需要继续维护向量、索引与源数据之间的版本关系。本文结合 MiniVectorDB 加赛实测、图文检索教学样例和 SQLite 模型，检验这三个环节的边界。
 
-加赛最后一次提测提交为 `813a59ac4f08a9e47712913d2463e4a29c571b5e`。该提交的 Prompt 材料保留了回滚、强杀恢复和并行 TopK 实验记录。R1、Q7 属于各自的候选实验，版本及复核材料见第 1.4、2.6 节。
+加赛最终提测为 `813a59ac4f08a9e47712913d2463e4a29c571b5e`。回滚、强杀恢复和并行 TopK 记录见该提交的材料。R1 和 Q7 属于各自的候选实验。 [R1 逐对耗时](#r1-pairs) · [Q7 逐轮数据](#q7-pairs) · [SQLite 脚本与输出](#sqlite-reproduction)
 
 ## 一、数据库如何确定哪些数据可见
 
 ### 1.1 一条 SQL 如何变成读写操作
 
-以商品表为例，主键标识商品，类目和库存参与过滤，向量参与相似度计算。一条“筛选有货商品，再按距离取前十”的查询，先经过解析和名称、类型检查，再由执行计划决定怎样访问数据。比如，计划可以先用类目索引找出一批主键，再检查库存并对剩余行计算距离。类目覆盖了表中大部分行时，大量回表可能抵消索引收益，全表扫描也可能是合理选择。无论访问路径怎样变化，返回的行都要满足同一条查询的过滤、可见性和排序要求。
-
-几种索引解决的问题不同。主键索引回答“这条记录在哪里”，普通索引支持等值和范围等谓词，全文倒排索引从词找到文档，向量索引则帮助找到近邻候选。索引为查询节省工作，也会增加写入、存储与维护成本。更新类目要处理普通索引里的旧键，更新商品图则还要考虑派生向量及其索引何时跟上。 [seekdb 决赛分支的查询与索引示例](https://github.com/oceanbase/seekdb/blob/2026-competition-final/README.md)
+一条「查有货商品，按距离取前十」的 SQL，先解析并检查名称和类型，再由计划选择访问路径。可以先用类目索引缩小范围，回表查库存后算距离。类目命中大部分记录时，回表开销可能让顺序扫描更划算。不同路径必须遵守同一过滤、可见性和排序规则。主键索引定位记录，普通索引处理等值和范围，全文倒排索引按词找文档，向量索引缩小近邻候选。索引也增加写入和维护成本。 [seekdb 决赛分支的查询与索引示例](https://github.com/oceanbase/seekdb/blob/2026-competition-final/README.md)
 
 验证访问路径时，可以准备同一张商品表的两个过滤条件，一个只命中少数行，一个覆盖大部分行。用 `EXPLAIN` 看优化器选了什么，再用运行时 profile 核对实际路径、访问行数和耗时。估计与实际相差很大时，应检查统计信息和谓词相关性。比如雨具类目的库存分布可能与全表不同，用两个条件各自的平均比例相乘容易估错交集。 [CMU 15-445/645 查询优化讲义](https://15445.courses.cs.cmu.edu/fall2026/notes/15-optimization1.pdf) · [OceanSeek 运行时统计](https://docs.oceanbase.com/oceanseek/display_profile)
 
+在这个查询里，如果先把库存谓词推到扫描端，可以减少后续打分候选。假如只需要商品 ID 和距离，也可以先取必要的字段，最后再查商品详情。两种改写都要用原 SQL 的结果作对照。特别是把谓词移动到带 LIMIT 的算子两侧时，应检查候选的定义是否改变。即使两个执行计划都用了索引，它们读入的记录数、打分次数和输出集合也可能不同。
+
 ### 1.2 写入、提交和恢复是不同的时点
 
-一个数据库可以先把变更追加到日志，再把内存中的状态整理成更适合长期读取的磁盘布局。写前日志（WAL）的原则是让用于恢复的日志先持久化，再允许对应数据页持久化，提交确认也要满足约定的持久化条件。检查点为恢复保留已知状态。在 ARIES 中，分析可利用检查点的信息，而重做仍可能从早于检查点的脏页最早必要日志位置开始。以 OceanBase 的 LSM 存储架构为例，写入先进入 MemTable，冻结后可转储为磁盘上的 SSTable，后续再合并多个版本的数据。加赛原型采用自己的追加日志和检查点。 [ARIES 原论文](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf) · [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [OceanBase 重做日志](https://docs.oceanbase.com/oceanbase-database/V4.4.2-redo-logs)
+WAL 要求相应日志先于数据页持久化。以 ARIES 为例，未提交的脏页可以落盘，已提交的修改也可能还在日志里。恢复时先分析，再重做缺失的修改，最后撤销未完成事务，补偿日志让撤销本身可以重做。检查点帮助分析，重做的起点仍可能早于检查点。 [ARIES 原论文](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf)
 
-例如设备遥测连续写入、偶尔回查历史，先在内存聚合记录、再按批生成有序文件，可以把一部分零散写变成批量写。如果不同层级同时包含同一设备的数据，读取可能要访问多份有序文件，合并过程也会重写历史数据。压测时应记录合并前后每批写入的实际磁盘字节和读延迟。这样才能判断吞吐提升是否来自批量写，以及多付出了多少读写开销。 [O’Neil 等人的 LSM-Tree 原论文](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf)
+OceanBase 的 LSM 存储先写 MemTable，冻结后转储为有序 SSTable，再合并不同层的数据。以连续写入的设备遥测为例，批量转储节省零散写，查询可能需要读多份文件，合并也会重写数据。压测应同时看写入吞吐、实际磁盘字节和读延迟。 [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [LSM-Tree 原论文](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf)
 
-ARIES 展示了一个需要区分日志与数据页的例子。它允许尚未提交事务的脏页落盘，也允许事务提交时先持久化日志、稍后再落盘数据页。崩溃后先分析哪些事务尚未结束、哪些页可能需要重做。重做按日志补上尚未反映在数据页中的修改，其中可以包含未提交事务的修改。随后撤销未完成事务，补偿日志则让撤销过程本身也可重做。这解释了为什么数据文件上有一笔修改仍要查提交状态，以及为什么已经提交的数据可以暂时只存在于可重放的日志中。 [ARIES 原论文](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf)
+数据页上出现修改、提交记录达到约定的持久化点、客户端收到确认，是三个可分别中断的时点。对第一种情况，恢复还要根据提交状态决定保留什么。对第二种情况，数据页即使尚未落盘，也可能通过日志恢复。对第三种情况，客户端只有观察到通信结果。判断应用能否安全重试时，需要拿到该业务操作的可核对状态。
 
 **加赛实测**覆盖两组实验：一次批量语句失败测试，以及两个时点的强杀对照。
 
@@ -30,7 +30,7 @@ ARIES 展示了一个需要区分日志与数据页的例子。它允许尚未�
 | 写入提交标记前强杀 | 3 次都没有成功回包，重启后都是 0 行 | 这个时点的批次在恢复后不可见 |
 | 持久化完成、发出成功回包前强杀 | 诊断记录显示 `fdatasync` 已返回。3 次都没有成功回包，重启后均完整看到 100 行，逐行值一致 | 客户端没有收到确认时，提交状态可能未知。只看是否收到回包，无法决定能否安全重试 |
 
-第一组核对的是日志长度和记录可见性。强杀对照检验了一个初始假设：客户端没收到成功回包，能否按未提交处理？两个时点的回包情况一样，重启结果却分别为 0 行和 100 行，因此应先把提交状态视为未知。应用若要在重连后查证，可以在同一事务里记录唯一业务操作号，再按号查询。实测范围是进程强杀和表内两个时点，外部副作用与重试的幂等性需要另行验证。 [加赛最后一次提测的实验材料](https://github.com/Client-Qv0/cpt-seekdb/blob/813a59ac4f08a9e47712913d2463e4a29c571b5e/agent/conversation.json)
+我们原先想用有无回包判断是否提交。两个强杀时点都没回包，重启却分别见到 0 行和 100 行，因此超时后应先把提交结果视为未知。例如报销表可在同一事务记录唯一业务操作号，重试时按号核对并复用原结果，付款等外部操作还需各自去重。实测限于表内状态与进程强杀。 [加赛最后一次提测的实验材料](https://github.com/Client-Qv0/cpt-seekdb/blob/813a59ac4f08a9e47712913d2463e4a29c571b5e/agent/conversation.json) · [幂等请求示例](https://docs.stripe.com/api/idempotent_requests)
 
 ### 1.3 并发时，读到哪个版本由隔离规则决定
 
@@ -40,13 +40,17 @@ ARIES 展示了一个需要区分日志与数据页的例子。它允许尚未�
 
 跨行约束需要另一层保护。假设值班表要求至少留一名工程师。甲乙各自在同一份快照中看到对方在岗，于是各自把自己那行改为离岗。两笔事务修改的是不同记录，快照隔离下可能都提交，最终无人值班。这就是写偏差。可以使用可串行化隔离并处理冲突重试，也可以在班次表维护在岗计数，在同一事务里条件扣减计数并修改个人状态。后一种做法让两笔变更竞争同一条班次记录，并要求所有在岗变更都维护该计数。 [Berenson 等人关于快照隔离和写偏差的论文](https://arxiv.org/abs/cs/0701157)
 
+验证时可让两个会话都读完再各自写入，最后核对在岗人数和两次提交的结果。只看每条 UPDATE 是否成功，会漏掉跨行约束在提交后才被破坏的情况。
+
 ### 1.4 开发中遇到的问题：大表扫描怎样减少零散读
 
 **加赛实测 · 独立候选。R1 未合入最终提测版本 `813a59ac`。** R1 的 `f533e040` 不是 `813a59ac` 的祖先，最终版 `src/storage.cpp` 也没有 R1 的 512 行暂存、64 KiB 合并间隙和 1 MiB 合并上限。下面的收益对应 R1 候选和各自的测试负载。 [R1 的扫描实现](https://github.com/Client-Qv0/cpt-seekdb/blob/f533e0402eedc54af0392cd14c20594d771f9b88/src/storage.cpp#L793-L830) · [最终提测源码](https://github.com/Client-Qv0/cpt-seekdb/blob/813a59ac4f08a9e47712913d2463e4a29c571b5e/src/storage.cpp)
 
-紧凑视图装不下时，MiniVectorDB 会按主键顺序扫描日志中的行。R1 开发时用 `strace` 观察到，50,000 行的测试表原先每次查询约发出 50,000 次 `pread64`。候选实现先暂存一批记录的位置，把文件内偏移连续或只有小间隔的记录合并到一次读取中，再从缓冲区切出每行，按原来的主键顺序交给查询执行。单个合并区间限制为 1 MiB，向前间隙上限为 64 KiB。按主键相邻的两行如果在日志中物理位置分散，就会更频繁地结束并重新开始读取区间。 [R1 实现与验证报告](https://github.com/Client-Qv0/cpt-seekdb/blob/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/REPORT.md)
+紧凑视图装不下时，MiniVectorDB 按主键顺序读日志。R1 把偏移连续或向前间隙较小的记录合并读取，随后从缓冲区切出每行，保持主键顺序。逻辑上相邻的记录如果物理上分散，合并区间就频繁中断。 [R1 实现与验证报告](https://github.com/Client-Qv0/cpt-seekdb/blob/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/REPORT.md)
 
 为了看物理布局会不会改变收益，我们对同一份 30,000 行块内乱序数据在 checkpoint 前后分别做了 6 对交替测量。归档记录两边 `(id, v)` 逐行相同，重排后向后跳从 743,200 次降到 0，合并段数从 750,350 降到 2,950。按照团队交接中列出的逐对耗时复算，R1 在重排前**慢 28.8%（0/6 更快）**，重排后**快 37.3%（6/6 更快）**。该结果对应这份数据和两种物理布局。 [布局与逐行比对摘要](https://github.com/Client-Qv0/cpt-seekdb/blob/ea68782a21f89b71a2d2301c54ac3bf1d1b17b8c/agent/conversation.json)
+
+<a id="r1-pairs"></a>
 
 <details>
 <summary>复算 30k 布局对照：团队交接记录中的六对耗时</summary>
@@ -60,17 +64,13 @@ ARIES 展示了一个需要区分日志与数据页的例子。它允许尚未�
 | checkpoint 后 · 基线 | 2646 | 2748 | 2750 | 2730 | 2764 | 2602 |
 | checkpoint 后 · R1 | 1697 | 1831 | 1674 | 1631 | 1709 | 1654 |
 
+50,000 行绕过紧凑视图的测试中，两次基线耗时为 8.46 s、9.04 s，R1 为 5.15 s、4.87 s。10,000 行参考负载命中紧凑视图，20 对 JSON 复算的中位降幅为 3.72%，R1 在 12/20 对中更快。两组负载与资源口径有别。 [50k 验证报告](https://github.com/Client-Qv0/cpt-seekdb/blob/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/REPORT.md) · [10k 的 20 对原始 JSON](https://github.com/Client-Qv0/cpt-seekdb/tree/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/reference)
+
 </details>
 
-同一逻辑数据仅改变物理布局后，候选从落后变为领先，因此采用判断必须考虑具体扫描路径与布局。我们保留 R1 为独立候选。作为补充，10,000 行参考负载命中紧凑视图，20 对原始 JSON 的查询耗时降幅中位数为 **3.72%**，候选 **12/20** 对更快。 [10k 参考负载的 20 对原始测量 JSON](https://github.com/Client-Qv0/cpt-seekdb/tree/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/reference)
+同一份逻辑数据在重排前后呈现相反收益。这个结果把采用判断收窄到实际扫描路径和物理布局，R1 因此保留在实验分支。
 
-### 1.5 日常办公：报销提交超时，重复点击产生两张单
-
-**设计推演。**
-
-办公室里很容易遇到这种情况。员工在手机上提交报销单，页面一直转圈，于是再点一次。第一笔可能已经入库，只是响应在返回途中丢失。排查时按员工和提交标识关联请求日志及落库记录，确认是同一次提交被重试，还是用户确实录了两份单。仅在前端禁用按钮只能覆盖一部分操作路径。
-
-客户端可为一次提交生成请求号，把 `(employee_id, request_id)` 设成唯一约束。重试时核对金额和附件等内容，一致则返回原单号，内容不同则提示冲突。通知和付款还要按相同业务操作分别去重。 [Stripe 的幂等请求设计](https://docs.stripe.com/api/idempotent_requests)
+排查类似改动，应分别数系统调用、每个合并区间覆盖的行数和实际读字节。只看到调用减少，仍可能漏掉读取间隙增加的字节或拆分缓冲区的成本。
 
 ## 二、向量数据库如何定义检索正确性
 
@@ -90,11 +90,13 @@ L2 衡量欧氏距离，余弦相似度衡量方向的一致程度，内积同�
 
 ![全表先取两条会选中缺货的 A 和 B，在有货集合内取两条会返回 C 和 D](images/filtered-topk.png)
 
-精确扫描可以逐个计算合格候选的距离，用大小为 K 的堆保留最优结果。若优化能证明某个候选的距离下界已严格大于当前第 K 名的距离，也可以安全略过精算。相等时还要考虑主键决胜。ANN 则容许用有限的索引搜索换性能。以 HNSW 为例，它从较稀疏的高层图导航，再在底层搜索候选。扩大搜索宽度通常会增加探索和距离计算，可能改善召回。过滤很严格且命中集合很小时，可以直接精扫过滤结果。先搜再过滤的近似方案，需要验证实际返回条数及相对过滤后真值的召回，尤其要关注候选预算不足的情况。 [HNSW 原论文](https://arxiv.org/abs/1603.09320)
+精确扫描可以逐个计算合格候选的距离，用大小为 K 的堆保留最优结果。距离下界严格大于当前第 K 名才可跳过精算，等距还要按主键决胜。过滤后集合很小时可直接精扫。ANN 用有限搜索换速度，具体损失取决于索引省掉了哪一步。
 
-IVF 则先按聚类中心把向量分桶，查询时只探测一部分相关桶，再在桶内找近邻。如果真正最近的点落在未探测的桶里，末端的精确重排也找不回它。HNSW 的搜索宽度和 IVF 的探测桶数都可用来调节候选预算，应结合具体数据分布测试。OceanSeek 的官方文档还给出了前置过滤、过滤后暴力搜索和后置过滤等执行方式。用相同的过滤条件生成精确真值，才能比较这些路径的实际影响。 [OceanSeek 向量索引](https://docs.oceanbase.com/oceanseek/vector-index-overview) · [HYBRID_SEARCH 搜索参数](https://docs.oceanbase.com/oceanseek/hybrid_search)
+- HNSW 先在较稀疏的上层图导航，再到底层搜索。增加搜索宽度通常会访问更多候选。 [HNSW 原论文](https://arxiv.org/abs/1603.09320)
+- IVF 先聚类分桶，再探测部分桶。若漏掉近邻所在的桶，末端重排也找不回来。后置过滤还可能耗尽候选预算。 [OceanSeek 向量索引](https://docs.oceanbase.com/oceanseek/vector-index-overview)
+- PQ 用子空间码本编号压缩向量，近似距离会改变候选顺序。用同一批候选分别做 PQ 打分和原向量重排，可以区分距离误差与漏召回。 [PQ 原论文](https://doi.org/10.1109/TPAMI.2010.57)
 
-向量维度高、内存吃紧时，IVF 还可以结合乘积量化（PQ）。它把一个向量拆成多个子空间，每段以码本编号表示，库向量因而可以用更短的编码保存。压缩近似距离本身也会产生排序误差。想区分误差来自哪里，可以分别比较原向量全扫、同一批候选用原向量重排、同一批候选用 PQ 近似打分。过滤也可以进入索引的设计。Filtered-DiskANN 在构图时同时利用向量位置和标签，以改善按标签导航的能力。论文实验主要讨论单标签过滤，多条件组合仍要单独测试。 [PQ 原论文](https://doi.org/10.1109/TPAMI.2010.57) · [Filtered-DiskANN 原论文](https://harsha-simhadri.org/pubs/Filtered-DiskANN23.pdf)
+过滤时还要决定何时缩小候选。有少量合格记录，可先走普通索引再精扫。允许近似、且候选范围很大时，可以让索引遍历利用过滤条件，或分批扩搜后过滤。后一条路径应记录实际拿到多少合格候选与扩搜次数。若不同过滤条件都用相同预算，稀有条件可能先耗尽预算。比较前置和后置过滤，应对照同一个过滤后的精确真值。 [OceanSeek 向量索引过滤策略](https://docs.oceanbase.com/oceanseek/vector-index-hints)
 
 ### 2.3 用独立真值检查并行 TopK
 
@@ -106,27 +108,30 @@ IVF 则先按聚类中心把向量分桶，查询时只探测一部分相关桶�
 
 **合并层小实验。** 原用例的等距候选恰好前片主键更小，因此错误地按片序决胜也可能通过。把距离为 1 的主键 40 放在前片，主键 20 放在后片，将 K 设为 1。Python 对照中，仅按距离合并返回 40，按 `(距离, 主键)` 合并返回 20。这样能单独检验并列决胜；输入是人工排列的切片，结论限于合并层模型。 [脚本和输出](#sqlite-reproduction)
 
+检查引擎结果时还要区分候选是否找全、输出是否按约定排序。如果只比较返回 ID 的集合，同一批等距记录被打乱也可能通过。如果只比较并行与串行结果，两条路径共享的距离计算错误也可能被掩盖，这正是独立参考的用途。
+
 ### 2.4 Recall、QPS 和 P99 要在同一负载下读
 
 本文的加赛对照采用严格 ID Recall。先在合格且可见的记录中按「距离、主键」计算真值 TopK，再数近似结果命中了多少个不同的真值 ID，分母为 `min(K, N)`。若 K=1 且 A、B 等距，主键规则选 A，那么返回 B 的严格 ID Recall 为 0；使用距离阈值的评估可以把 B 算作命中。空集合单测是否正确返回空，违反过滤条件单记为正确性失败。用户是否觉得搜出的商品合适，还需要相关性标注。 [ANN-Benchmarks 的召回口径](https://arxiv.org/html/1807.05614#S2.SS1)
 
 QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延迟以内完成。增大索引搜索宽度可能提高 Recall，同时增加计算和排队。比较时固定数据、距离度量、K、查询集、预热和发压方式，分开报告有过滤和无过滤。固定到达速率时，可同时观察成功 QPS、超时率和 P99；按固定并发数发压时，慢请求会延迟下一次发送，要注明这种闭环口径。再扫描搜索宽度或探测桶数，从满足召回要求的配置中比较资源和延迟代价。 [ANN-Benchmarks 论文](https://arxiv.org/abs/1807.05614)
 
-以企业文档为例，可以把查询按三种意图分组：查精确料号、用自然语言查故障描述、按权限查特定文档集。第一组适合检验关键词匹配，第二组可以检验表述变化下的语义检索，第三组还要检查权限违规是否为零。先比较全文、向量和融合三条路径，再在人工分级标注上报告 nDCG@K，检查更相关的文档是否排得更靠前。ANN 的 Recall@K 仍用同度量的精确近邻计算。这样的分组可以解释为什么一个索引的近邻召回提高了，最终找到正确手册的比例却未必同步提高。 [BEIR 跨数据集检索评测论文](https://datasets-benchmarks-proceedings.neurips.cc/paper_files/paper/2021/hash/65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html)
+**设计推演。** 固定过滤条件与真值，以相同到达速率比较低、高两档搜索宽度，按常见和稀有条件分别记录 Recall、成功 QPS、超时率和 P99。应用还要查业务真值。例如团队 Agent 取当前周报模板，应先限定授权项目、按生效时间查版本。向量近邻的 Recall 再高，也不能代替这些检查。 [LongMemEval 的知识更新和时序评测](https://proceedings.iclr.cc/paper_files/paper/2025/hash/d813d324dbf0598bbdc9c8e79740ed01-Abstract-Conference.html)
 
-### 2.5 迁移到 Agent 长期记忆
+对企业手册，可分别用精确料号、自然语言故障描述和受权限约束的查询测试全文、向量及融合三条路径。用人工分级标注算 nDCG@K，观察真正相关的页面排在多前面。这里的业务相关性和 ANN 对同一向量度量的近邻召回是两条测量轴。发现结果变差时，可以先查模型和度量，再查索引是否漏掉近邻。 [BEIR 检索评测论文](https://datasets-benchmarks-proceedings.neurips.cc/paper_files/paper/2021/hash/65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html)
 
-**设计推演。**
-
-「这个饼干我能不能吃」可能很难通过相似度找回先前记录的过敏信息。可用来自认证会话的 `user_id` 直接查当前关键限制，再用向量检索补找相关历史。对会更新的属性，记录生效时间和入库时间，同时支持更正与撤回。回归用例应覆盖漏掉关键记录、取错版本、混入他人记录以及证据不足。 [LongMemEval 的时间推理、知识更新与拒答评估](https://proceedings.iclr.cc/paper_files/paper/2025/hash/d813d324dbf0598bbdc9c8e79740ed01-Abstract-Conference.html)
-
-### 2.6 开发中遇到的问题：向量内核通过单测，端到端收益没有复现
+### 2.5 开发中遇到的问题：向量内核通过单测，端到端收益没有复现
 
 **加赛实测 · 本地候选。**
 
-我们试过让 AVX2 在一组 8 个候选上直接返回一个位掩码，省去把整数分数逐个取出再比较的工作。正确性测试特意让分数等于阈值，确认这类行会进入精算。还测试了乱序候选和非 32 对齐维度，避免测试只覆盖主路径。候选通过 9 项 Release 测试，40 组配对的完整有序回包摘要均与对照一致。
+我们尝试让 AVX2 直接为 8 个候选生成位掩码并按置位收集结果。等阈值候选仍进入精算，40 组有序回包摘要与对照一致。相同的 10,000 行、128 维、1,000 条 TopK-10 本地负载中，查询中位降幅从首轮 **3.40%** 回落到确认轮 **1.60%**。确认轮未达到事先设定的 3%，因此弃用。归档可复算，完整复跑还需要本地候选补丁和驱动。累计耗时可算聚合 QPS，逐请求 P50/P99 和同批独立真值 Recall 缺测。 [Q7 实验归档](https://github.com/Client-Qv0/cpt-seekdb/blob/5228dbfd66aee4d9b8df57ce105fe193f08f3fab/validation/q7-survivor-mask-li-20261116/REPORT.md) · [逐轮计时与复算口径](#q7-pairs)
 
-配对负载固定为 10,000 行、128 维、1,000 条 TopK-10 查询，半数为等值过滤。每组用两次相同基线运行之总查询耗时的几何平均作为对照。先按「混合请求耗时中位降幅至少 3%」判断是否采用。首轮达到门槛，确认轮只降 **1.60%**，所以保留了正确性结论，候选退出采用路径。这个反例让我们把判断依据从首轮达标改成相同负载下独立复测也达标。 [40 组逐轮测量字段与复算口径](#q7-pairs)
+第一次达标只说明那一轮的耗时下降。确认轮之后，采用标准仍以实际请求的重复测量为准。定位慢查询时，可以用相同输入看实际过滤路径、候选数量和索引搜索阶段，再重新测完整请求。并行线程的累计时间和重叠阶段的统计可用于定位，端到端时间要单独计时。 [OceanSeek 向量查询的执行统计](https://docs.oceanbase.com/oceanseek/display_profile)
+
+<a id="q7-pairs"></a>
+
+<details>
+<summary>复核 Q7：40 组逐轮计时字段和回包摘要</summary>
 
 | 同一负载下的观察 | 首轮 20 组 | 确认轮 20 组 |
 | --- | ---: | ---: |
@@ -135,14 +140,7 @@ QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延�
 | 聚合查询 QPS 中位数，对照 → 候选 | 8,973.9 → 9,236.0 | 8,864.6 → 9,115.7 |
 | 完整有序回包摘要一致 | 20/20 | 20/20 |
 
-这里的 QPS 是 1,000 条查询除以两类查询阶段的累计耗时，范围只包括已计时的查询，不含写入、准备阶段或并发饱和测试。归档可复算这些统计，完整复跑还需要本地保存的候选补丁与 benchmark 驱动。确认轮另有旧基线运行，两轮差异的原因仍待定位。累计耗时无法还原逐请求 P50/P99。回包摘要证明候选与基线一致，这组未逐请求对独立真值计算 Recall。优化目标是精确模式的粗筛成本，因此未对 ANN 参数做扫描。第 2.3 节的独立真值校验属于另一组实验。 [Q7 实验归档与环境](https://github.com/Client-Qv0/cpt-seekdb/blob/5228dbfd66aee4d9b8df57ce105fe193f08f3fab/validation/q7-survivor-mask-li-20261116/REPORT.md)
-
-遇到线上或集成环境中的慢查询，可以把这套方法迁移到可观测的查询阶段。先用固定输入复现，再查看实际过滤路径、候选数量、过滤时间和索引搜索时间，最后用同一请求集测端到端 P99。OceanSeek V4.6.3 的 `DISPLAY_PROFILE()` 提供路径、候选和各阶段耗时字段。并行线程的累计耗时可能高于查询墙钟，部分阶段耗时也互相包含，因此不应直接相加作为端到端结果。 [OceanSeek 向量查询的执行统计](https://docs.oceanbase.com/oceanseek/display_profile)
-
-<a id="q7-pairs"></a>
-
-<details>
-<summary>复核 Q7：40 组逐轮计时字段和回包摘要</summary>
+两批均有半数查询含等值过滤。QPS 只计算已计时的查询阶段，不含写入和准备。确认轮另有旧基线运行，差异原因未定位。优化针对精确粗筛，未扫描 ANN 参数。
 
 下表从本地归档 `q7-survivor-mask-20261116` 的两批 `round-*.json` 直接提取。`base` 与 `repeat` 是同一基线的两次测量，`mapped` 是掩码候选。每次运行的查询总耗时是相应的过滤与无过滤纳秒值之和。设两个基线总耗时为 A1 和 A2，候选为 B，配对降幅为 `100 × (1 − B / sqrt(A1 × A2))`。QPS 以 `10^12 / 查询耗时（ns）` 计算后逐批取中位数，对照组使用上述几何平均。正降幅计作候选胜出。
 
@@ -198,10 +196,6 @@ candidate-confirm,20,3181,52380706,60216405,51913905,60384104,51991407,58125804,
 
 </details>
 
-### 2.7 团队 Agent：为什么周报用了别的项目模板
-
-**设计推演。** 项目 A 在 3 月换周报模板，7 月才补录 1 月的旧模板。按入库时间取最新会拿错。应从已授权会话取得项目范围，按属性和目标日期查询生效版本。如果要回答「截至 6 月系统掌握了什么」，还需用入库时间排除 7 月补录的数据。向量检索可用于「上次压测为什么推迟」这类问题，从授权范围内找会议纪要并带回来源。
-
 ## 三、多模态 AI 列如何维护和恢复
 
 | 内容 | 证据层级与范围 |
@@ -214,23 +208,27 @@ candidate-confirm,20,3181,52380706,60216405,51913905,60384104,51991407,58125804,
 
 ### 3.1 从商品图片到混合检索
 
-**外部资料。**
+**外部资料。** 图文路用兼容的文本与图片编码器生成向量，再按相似度召回。全文路按标题和描述中的词召回。倒数排名融合（RRF）对每路第 r 名加 `1/(c+r)`，只对入选的候选计分。OceanSeek 文档给出从图片 URL 生成向量、以文搜图，以及异步或手动刷新模式的示例。 [OceanSeek 图片语义索引](https://docs.oceanbase.com/oceanseek/semantic-search) · [pyseekdb 的 RRF 示例](https://github.com/oceanbase/pyseekdb/blob/develop/docs/guide/dql.md#53-hybrid-search)
 
-商品表保存主键、标题、类目、库存和图片引用。图片向量作为派生数据，关联到具体的图片版本和模型版本。稳定的图片对象版本也很重要。同一个 URL 的内容可能被覆盖，异步任务应当拿到对应版本的对象或校验内容摘要，才能确认算的是哪张图。
+**教学样例。** 查询「雨天通勤背包」，只看有货商品。缺货 X 在图文向量路和全文路均排第一。固定全量顺序分别为 `X、A、B、C` 和 `X、C、B、A`，每路取两条，等权 RRF 设 `c=60`。下表为手算结果，另需在真实产品上核对两路候选、融合结果和刷新时序。
 
-OceanSeek 的语义索引文档给出了从图片 URL 自动生成向量、再用文字查图的实例，并为图片索引列出异步和手动刷新模式。 [OceanSeek V4.6.3 语义检索](https://docs.oceanbase.com/oceanseek/semantic-search)
+| 操作 | 图文向量路 | 全文路 | 融合结果 |
+| --- | --- | --- | --- |
+| 各取 Top2，再去掉缺货 X | X、A → A | X、C → C | 只剩 A 和 C，B 无法参与 |
+| 在有货集合中各取 Top2 | A、B | C、B | B 得 `2/62` 居首，A、C 各 `1/61` |
+| B 换图已提交，新向量待刷新，标题和描述未变 | A、C，B 的旧向量退出 | C、B | C 得 `1/61+1/62`，A 得 `1/61`，B 只从全文得 `1/62` |
 
-**设计推演。** 本文把 `image_source_version` 定义为图片模型输入的版本。图片对象或任何改变模型输入的字段发生变化时，该版本递增。库存和类目在本例中只用于过滤，所以单独修改它们时保持图片源版本。模型升级由独立的 `model_version` 标识。
+B 的新向量进入索引后，应按新图与查询的相似度重新排序。本文的 `image_source_version` 只随图片对象或影响模型输入的字段变化，库存变化由查询直接过滤。图片引用应指向稳定对象版本或可核对的内容摘要，模型升级由独立的 `model_version` 标识。
 
-用户输入「雨天通勤背包」时，可以把文本编码后在图片向量索引上搜索，同时在标题和描述的全文索引上查型号、品牌等词。类目、库存和访问条件约束两路候选。两路排序分数的量纲可能不同，可以用倒数排名融合（RRF），对每路中排名为 $r$ 的候选累加 $1/(c+r)$，按总分排序。同一商品在两路都排得靠前，就能积累两路贡献。融合只能处理已经被召回的候选，因此每路候选数和过滤条件仍会影响结果。若用于 RAG，生成模型再使用搜出的证据回答，答案质量还取决于证据是否相关、充分。 [seekdb 混合检索示例](https://github.com/oceanbase/seekdb/blob/2026-competition-final/README.md) · [RRF 原论文](https://doi.org/10.1145/1571941.1572114)
+若在产品环境复验，可固定四件商品、过滤条件和每路返回数，记录各路实际候选及 RRF 得分。换图时分别记录源记录提交、新向量生成和首次可检索的时点。用预生成向量可以先复验过滤与融合，生成时延和图片语义匹配仍应按所用模型另测。
 
-同一种检索设计用于设备手册时，索引的粒度也要重新选。单靠 OCR 文本，可以按型号快速定位页码，但表格行列的对应关系可能在抽取时丢失。ColPali 直接从页面图像生成多个向量，并在查询时做细粒度匹配，能为版式和插图保留更多信息，同时需要维护和比较更多向量。若同时做两路检索，可以先把候选统一到「文档 ID、文档版本、页码」再融合，避免同一页的多个片段占去多个名额，返回答案时也能回到原页核对。 [ColPali 论文与 ViDoRe 评测](https://arxiv.org/abs/2407.01449) · [多模态 RAG 综述](https://aclanthology.org/2025.findings-acl.861/)
+这里有两个独立的数量：每路允许送进融合的候选数，以及最终展示给用户的结果数。只增加最终展示数，无法把已经被各路 Top2 丢掉的 B 找回来。如果融合结果用于生成回答，还应返回命中商品及图片版本，方便追溯依据。
 
 ### 3.2 把模型调用移出写事务，用版本校验保护写回
 
 **设计推演。**
 
-一种简单做法是同步生成向量，等源数据和派生数据都准备好再提交。它可以提供更直接的可见性语义，但模型调用的延迟和失败可能拖住写路径。我们为商品换图案例选择异步维护，允许新图提交后短时间没有可检索的新图向量。下面是拟议设计。
+同步生成会把模型耗时和失败带进写路径。样例选择异步维护，允许新图提交后短时间只有全文命中。
 
 1. **提交源记录和任务。** 在同一数据库事务中更新图片引用和 `image_source_version`，并插入待处理任务。事务回滚时，两者一起撤销。任务记录包含商品主键、记录代次、图片源版本和目标模型版本。这个做法借鉴了事务发件箱，把待处理任务和业务更新一起持久化。 [Transactional Outbox](https://microservices.io/patterns/data/transactional-outbox.html)
 2. **在事务外计算。** 后台执行器读取已提交的任务，用对应版本的图片生成向量。任务处理可能超时或重试，完成顺序也可能不同于提交顺序。
@@ -239,44 +237,36 @@ OceanSeek 的语义索引文档给出了从图片 URL 自动生成向量、再�
 
 **候选被旧版本占满时也要补取。** 设索引按距离依次返回 A 旧版、B 当前版、A 当前版，两个当前向量都已在索引里，K 为 1。脚本中的最小对照显示，取一个再验版本会返回空，继续取下一个才能返回 B。这时只补查未入索引的行没有用。精确模式下，只有候选按最终全序到来或能证明剩余候选无法胜出，才能提前停止。ANN 模式可设置扩搜预算，耗尽时按接口约定回退或报告结果不完整。 [模型对照与运行输出](#sqlite-reproduction)
 
-例如商品先提交图片 `v1`，再提交 `v2`，而 `v2` 的任务先算完。此时写入 `v2` 后，即使 `v1` 任务返回，它在条件写回时也会因为源版本不匹配被拒绝。如果商品删除后又用同一主键创建，新的记录代次与旧任务不同，即使源版本号重新从 1 开始也不会误认。模型升级同样要按版本隔离向量和索引，查询使用与该索引相匹配的模型。
+商品删除再以同一主键创建时，记录代次用于区分两条记录，即使图片源版本重新从 1 开始也能识别旧任务。同一机制可迁移到票据补传：旧附件的 OCR 结果退出当前版本，人工核定值另存并关联其附件。
 
 ![商品先后提交 v1 和 v2，v2 先完成且成功写回，迟到的 v1 被拒绝](images/ai-column-versioning.png)
 
-**外部资料。** seekdb 决赛分支 README 描述的 Change Stream 从重做日志获取已写入数据的变更，由增量与快照索引共同服务检索。本节的设计还需要处理更早的一个阶段，即模型生成向量后，任务表和条件写回如何确认它属于当前图片。 [seekdb 决赛分支的异步索引说明](https://github.com/oceanbase/seekdb/blob/30a2eac120eb1cbd72fcde64eea02b088cac8e71/README.md#why-seekdb-for-agents)
+**外部资料。** seekdb 决赛分支说明中的 Change Stream 从日志获取变更，由增量与快照索引共同服务检索。这里的任务表处理更早一步，确认外部模型返回的向量属于当前图片。 [seekdb 异步索引说明](https://github.com/oceanbase/seekdb/blob/30a2eac120eb1cbd72fcde64eea02b088cac8e71/README.md#why-seekdb-for-agents)
 
-### 3.3 用事务模型验证乱序与重试
+### 3.3 用事务模型检验版本校验、乱序与重试
 
-**SQLite 小实验。** [完整复现脚本和运行输出](#sqlite-reproduction)
+**SQLite 小实验。** 旧对照先让前台提交图片版本 2 并写入了新向量。此时仅检查主键和向量为空也会返回 0 行，看不出版本条件是否起作用。改用两个连接，让前台提交版本 2 但向量仍为空，工作连接再写回旧 v1。两组都满足向量为空，只有完整条件检查记录代次、图片源版本和模型版本。
 
-我们用 SQLite 3.50.4 的临时磁盘数据库执行小实验，启用 WAL 和 `synchronous=FULL`。一张表保存当前商品的代次、源版本、模型版本和派生值，另一张表保存以这组版本标识为键的任务。用字符串代表模型输出，并手动安排任务完成顺序。任务提交和派生结果发布分别用本节描述的事务边界。
-
-```sql
-UPDATE product SET image_vector = ?
-WHERE id = ? AND generation = ? AND image_source_version = ?
-  AND model_version = ? AND image_vector IS NULL
-```
-
-新版本在提交时把自己的派生值置空。上述条件更新只允许对应版本首次发布，影响 1 行时在同一事务标记任务已完成。实际观察如下。
-
-| 检查 | SQLite 本地实测 |
+| 检查 | 观察结果 |
 | --- | --- |
-| 对照组仅按商品主键更新 | v2 已写入后执行 v1，当前派生值被覆盖为 v1 |
-| 按主键、代次和版本更新 | v2 更新 1 行，迟到的 v1 更新 0 行，v2 为 `done`，v1 为 `stale` 且不能再领取 |
-| 更新至 v3 后回滚 | 商品仍为 v2，v3 任务行数为 0 |
-| 删除后用同一主键重建 | 新记录代次为 2，旧代次任务更新 0 行，新记录的派生值仍为空 |
-| 源版本相同、目标模型升级 | 旧模型任务更新 0 行 |
-| 写回提交后让工作进程直接退出，再重开数据库重放 | 重放更新 0 行，首次提交的派生值和任务完成状态都可读 |
-| 领取后未完成，关闭连接再重开，推进模拟时钟 | 到期前无法重领。到期后尝试号从 1 增至 2，旧尝试更新 0 行，新尝试更新 1 行 |
+| 图片版本 2 已有向量，迟到的 v1 写回 | 仅验主键和空值、以及完整版本检查，均更新 0 行 |
+| **新图已提交，向量仍空，迟到的 v1 写回** | **仅验主键和空值更新 1 行，写入旧 v1。完整检查更新 0 行，等待正确向量** |
+| v2 先完成，v1 晚到 | v2 为 `done`，v1 更新 0 行并成为 `stale`，无法再次领取 |
+| 更新至 v3 后回滚 | 保留 v2，v3 任务数为 0 |
+| 同主键删除重建，或模型版本升级 | 旧代次和旧模型写回均更新 0 行 |
+| 写回提交后子进程直接退出，重开后重放 | 已发布向量和 `done` 仍可读，重放更新 0 行 |
+| 领取后连接关闭，重开并推进测试时钟 | 到期前不能重领。到期后尝试号从 1 增至 2，旧尝试更新 0 行，新尝试更新 1 行 |
 
-实验验证了单库事务中的版本校验、任务终态和过期租约重领。真实模型调用、多 worker 调度和实际向量索引的可见性仍需在目标环境验证。
+版本条件保护写回的对象，空值条件约束同一版本首次发布。脚本用字符串表示模型输出，提交后退出用例开启 WAL 和 `synchronous=FULL`。租约用例以可控时间模拟期限，生产应在持有写锁后用统一时间源核对。 [复现脚本和运行输出](#sqlite-reproduction) · [SQLite 写事务](https://www.sqlite.org/lang_transaction.html)
+
+这里的写回只在一条条件更新中完成。工作连接最初读到的版本可以用来生成结果，发布时仍要重新核对该版本是否有效。如果任务已经失去租约，即使它终于算出了与当前行匹配的向量，也由新的租约持有人完成发布。
 
 <a id="sqlite-reproduction"></a>
 
 <details>
 <summary>复核版本校验、任务租约、索引交接和 TopK 对照</summary>
 
-将代码保存为 `sqlite_reproduce.py`，执行 `python sqlite_reproduce.py`。脚本使用 Python 标准库和临时 SQLite 数据库。租约时间为可控的测试时钟，两连接用确定的语句顺序复现交错，索引用候选表和有序变更表模拟。
+将代码保存为 `sqlite_reproduce.py`，执行 `python sqlite_reproduce.py`。脚本使用 Python 标准库和临时 SQLite 数据库。租约用例使用新库默认日志模式，两连接按确定的语句顺序复现交错，索引用候选表和有序变更表模拟。
 
 ```python
 """Reproduce the report's deterministic SQLite and TopK counterexamples."""
@@ -472,10 +462,10 @@ def catch_up(db, generation, head):
         db.execute("UPDATE progress SET seq=? WHERE name=?", (seq, generation))
 
 
-def index_cutover_cases(path):
+def index_cutover_cases(path, guarded):
     active_view = """SELECT route.name, progress.seq, index_view.value FROM route
         JOIN progress USING(name) JOIN index_view USING(name)"""
-    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(path)) as index:
+    with closing(sqlite3.connect(path, timeout=0)) as source, closing(sqlite3.connect(path)) as index:
         assert source.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
         index.executescript("""
             CREATE TABLE source(value TEXT);
@@ -495,22 +485,34 @@ def index_cutover_cases(path):
         commit_change(source, 2, "v3")   # W+1 arrives after the readiness check.
         assert source.execute("SELECT value FROM source").fetchone() == ("v3",)
 
-        index.execute("BEGIN IMMEDIATE")
-        index.execute("UPDATE route SET name='new'")
-        assert index.execute(active_view).fetchone() == ("new", 1, "v2")
-        index.rollback()
-        print("cutover_control: switch_at_W=1; source=v3; active_value=v2")
-
         with index:
-            index.execute("BEGIN IMMEDIATE")
+            if guarded:
+                index.execute("BEGIN IMMEDIATE")
             head, = index.execute("SELECT max(seq) FROM changes").fetchone()
             assert head == 2
+            assert source.execute("SELECT name FROM route").fetchone() == ("old",)
+            try:
+                commit_change(source, 3, "v4")
+                write_result = "committed"
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                    raise
+                write_result = "SQLITE_BUSY"
+            assert write_result == ("SQLITE_BUSY" if guarded else "committed")
+            assert not source.in_transaction
+            source_head, = source.execute("SELECT max(seq) FROM changes").fetchone()
+            assert source_head == (2 if guarded else 3)
             catch_up(index, "new", head)
             index.execute("UPDATE route SET name='new'")
         assert source.execute(active_view).fetchone() == ("new", 2, "v3")
-        print("cutover: checked_W=1; locked_head=2; active=new; cursor=2; value=v3")
-        commit_change(source, 3, "v4")
-        assert source.execute(active_view).fetchone() == ("new", 2, "v3")
+        source_value, = source.execute("SELECT value FROM source").fetchone()
+        assert source_value == ("v3" if guarded else "v4")
+        print(f"cutover: barrier={guarded}; read_H=2; seq3_before_route={write_result}; "
+              f"source_at_switch={source_value}; cursor=2; indexed=v3")
+        if guarded:
+            commit_change(source, 3, "v4")
+            assert source.execute("SELECT seq,value FROM changes WHERE seq=3").fetchone() == (3, "v4")
+            print("cutover_retry: seq3_after_route=committed")
     with closing(sqlite3.connect(path)) as index:
         with index:
             index.execute("BEGIN IMMEDIATE")
@@ -518,7 +520,7 @@ def index_cutover_cases(path):
             head, = index.execute("SELECT max(seq) FROM changes").fetchone()
             catch_up(index, active, head)
         assert index.execute(active_view).fetchone() == ("new", 3, "v4")
-    print("cutover_reopen: active=new; cursor=3; value=v4")
+    print(f"cutover_reopen: barrier={guarded}; active=new; cursor=3; value=v4")
 
 
 if __name__ == "__main__":
@@ -534,7 +536,8 @@ if __name__ == "__main__":
         lease_cases(Path(folder) / "leases.sqlite")
         connection_cases(Path(folder) / "interleaving.sqlite")
         topk_cases()
-        index_cutover_cases(Path(folder) / "cutover.sqlite")
+        index_cutover_cases(Path(folder) / "cutover_control.sqlite", guarded=False)
+        index_cutover_cases(Path(folder) / "cutover_barrier.sqlite", guarded=True)
 ```
 
 本次运行输出如下。
@@ -555,58 +558,42 @@ two_connections: initial=None; guarded=True; affected=0; vector=None
 index_stub: id_only=[7]; version_checked=[]; after_refresh=[7]
 tie_merge: distance_only=[40]; distance_and_id=[20]
 stale_topk: filter_only=[]; continue_candidates=['B']
-cutover_control: switch_at_W=1; source=v3; active_value=v2
-cutover: checked_W=1; locked_head=2; active=new; cursor=2; value=v3
-cutover_reopen: active=new; cursor=3; value=v4
+cutover: barrier=False; read_H=2; seq3_before_route=committed; source_at_switch=v4; cursor=2; indexed=v3
+cutover_reopen: barrier=False; active=new; cursor=3; value=v4
+cutover: barrier=True; read_H=2; seq3_before_route=SQLITE_BUSY; source_at_switch=v3; cursor=2; indexed=v3
+cutover_retry: seq3_after_route=committed
+cutover_reopen: barrier=True; active=new; cursor=3; value=v4
 ```
 
 </details>
 
 ### 3.4 崩溃恢复与索引重建
 
-**设计推演。**
+**设计推演。** 任务领取时原子记录租约和递增的尝试号，续租和写回均核对尝试号和有效期。成功则将结果和 `done` 一起提交，确认过期的任务置为 `stale`，永久失败或超过重试上限的任务置为 `failed`。暂时失败按退避时间再领取，worker 失联时等租约到期重领。确认丢失可按终态去重，模型调用本身仍可能重复。当前模型验证的是发布时发现过期，若要节省旧任务的模型调用，还应在领取后、调用前检查。
 
-**任务怎样结束。** 持久任务从 `pending` 被领取为 `running`，原子设置租约截止时间和递增的尝试号。写回和续租都要核对持有的尝试号及未过期的租约。写回成功将结果和 `done` 一起提交。若已确认图片或记录代次不可能再匹配，持有当前租约的 worker 将任务置为 `stale`，使它退出领取集合。可重试错误回到待重试状态并设置下次运行时间，永久错误或超过重试上限进入 `failed` 并留存错误原因。worker 失联后，未到期的任务继续由原租约保护，到期后才能重新领取。第 3.3 节验证了过期重领和迟到 worker 无法发布，失败退避策略仍属设计。
+新索引从一致快照和对应日志位置 `S` 起步，持久记录连续应用到的位点 `W`。切换时与源写入短暂串行，打开屏障后重新读取提交头 `H`，追到 `H` 后发布新路由和进度。尾部过长则释放屏障继续追赶。切换后由新索引消费者从持久位置续读。实际索引和进度分处两套存储时，应先让索引变更落盘，再推进进度，重放须幂等。删除事件还要带记录代次，避免旧删除误伤重建后的记录。 [PostgreSQL 导出快照与逻辑变更流](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html#LOGICALDECODING-SNAPSHOTS)
 
-源事务提交后、领取前进程退出，可以从持久的 `pending` 任务继续。已领取但写回事务没有提交时，等待租约到期即可重跑。结果与 `done` 已提交而确认丢失时，重放读取终态，不再发布第二份结果。模型调用可能重复，幂等边界是数据库内的结果发布。
+**SQLite 小实验。** 新索引检查到 `W=1` 后，源连接提交序号 2（v3）。切换连接读到 `H=2` 后暂停，路由仍为旧索引。此时让第二个、零等待的写连接尝试提交序号 3（v4）。
 
-**索引怎样切换。** 用一致快照和对应日志位置 `S` 启动新索引。它从 `S` 之后消费有序变更，持续保存「已经连续、持久应用到哪里」，记为 `W`。日志要保留到所有相关消费者都已安全越过。若索引和进度分属不同存储，只有确认索引变更落盘后才能推进进度，恢复重放须幂等。删除事件带记录代次，重放旧代次删除时只移除同代次条目。 [PostgreSQL 导出快照与逻辑变更流](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html#LOGICALDECODING-SNAPSHOTS)
+| 对照 | 尝试切换前提交序号 3 | 路由切换瞬间 |
+| --- | --- | --- |
+| 不加写屏障 | 提交成功 | 源已是 v4，新索引只有 v3 |
+| 加 `BEGIN IMMEDIATE` | 收到 `SQLITE_BUSY` | 源与新索引都为 v3，切换后重试提交成功 |
 
-检查新索引已追到 `W` 后，仍可能有一次提交 `W+1` 赶在路由切换前。本文选择一个可验证的切换契约：发布前与源写入短暂串行，重新读取提交头部 `H`。新索引持久应用到 `H` 后，才原子发布新索引及其进度。尾部过长可先释放屏障并继续追赶。切换后由新索引的消费者从已持久的 `H` 之后继续读，进程重启也从这个位置续读。旧索引可等已接入的查询退出再回收。要求读到切换后某个提交的查询，需等待进度达到该提交，或合并尚未索引的变更。
+两组重开消费者后均从持久进度续到序号 3、读到 v4。差异发生在读头部到发布路由的窗口。实验验证的是同一个 SQLite 数据库内的写屏障和确定性交错。真实 seekdb 索引交接仍待验证，重点是不同持久化边界的故障重放和实际追平延迟。 [可执行对照与输出](#sqlite-reproduction)
 
-**SQLite 小实验。** 用两个连接和有序变更表固定交错。检查时 `W=1`，源连接随后提交 `W+1=2`，值变为 v3。直接切换的对照会读到 v2。加上切换事务后重新读取 `H=2`，应用并发布，立刻读到 v3。切换后源连接再提交序号 3，重开连接按持久路由和进度续读，得到 v4。该模型用一个 SQLite 事务覆盖变更应用、进度与路由，证据范围是这个交错。实际 seekdb 索引文件、崩溃期落盘协议和追平延迟仍待验证。 [切换对照脚本和输出](#sqlite-reproduction)
+切换完成后，后续查询仍可能要求读到比 H 更新的提交。可以按请求要求的位点等待消费者，或合并尚未索引的日志尾部。若采用短时缺失策略，客户端应能区分这段等待和永久无结果。验收时可以在应用索引变更后、推进进度前中断，再检查重放是否幂等。对删除重建，还应重放一条旧代次的删除并确认新代次仍可搜到。
 
-| 目标环境的回归用例 | 通过条件 |
-| --- | --- |
-| 确认追到 `W` 后暂停切换，用独立会话提交 `W+1` | 比较源快照和新索引，切换时已纳入 `W+1`，切换后新增更新由新索引继续消费 |
-| 重建期间删除商品并以同一主键重建，再重放旧删除 | 新代次仍可检索，旧代次候选被过滤 |
-| 索引变更写入后、进度推进前中断 | 重开后能重放该变更，查询无重复，进度不越过遗漏事件 |
-
-这些测试应同时记录源提交位置、索引持久进度、实际命中和查询延迟，才能判断值写对了以后多久可以搜到。
+已开始的查询应固定它所使用的索引代次与读取快照，旧索引要等这些查询结束再回收。这个读侧约束和写侧屏障各管一个窗口，测试时应分别暂停查询和源写入，避免把一次顺序执行误当成并发验证。
 
 ### 3.5 引入新模型时怎样切换索引
 
-**设计推演。**
+**设计推演。** 用 `(商品 ID, 代次, 图片源版本, 模型版本)` 让两套向量与索引并存，并向两套目标回放增删改。用同一批人工标注查询比较业务效果，再按各自空间的真值测 ANN 召回和 P99。切换时编码器与索引成对发布，旧索引若要回退仍须保持更新。第 3.3 节的单槽模型只验证了旧模型写回被拒绝。
 
-换模型时，整个集合的向量空间都可能变化。派生表可以用 `(商品 ID, 代次, 图片源版本, 模型版本)` 做键，让新旧向量和各自的索引并存。双运行期间，源更新和删除应用到两套目标。切换前用同一批带人工标注的查询比较新旧模型的检索质量，用各自空间里的精确真值检查 ANN 召回，并记录回填进度和查询 P99。切换时让查询编码器与索引成对生效。旧索引若用于回退，需确认它持续接收了更新，或明确可回退到的状态。第 3.3 节用的是单槽模型，只验证了旧模型任务被拒绝，两套向量并存仍是设计。
-
-### 3.6 开发中遇到的问题：读时版本正确，写回时源记录已经变更
-
-**SQLite 小实验。** 上一版让前台提交图片源版本 2 时同时填入派生值 v2。我们把条件弱化到只验主键和 `image_vector IS NULL` 后，发现仍然更新 0 行，因此原对照无法确定版本谓词是否起作用。这次增加实际异步路径的状态：工作连接先读到版本 1 并结束读语句，前台提交版本 2，但新向量仍为空。随后工作连接尝试写回手中的旧向量 v1。每次对照前重置数据。 [完整复现脚本和运行输出](#sqlite-reproduction) · [SQLite WAL 与连接隔离](https://www.sqlite.org/isolation.html)
-
-| 工作连接写回时，前台已提交的状态 | 主键 + 向量为空 | 加上代次、图片源版本、模型版本 |
-| --- | --- | --- |
-| 图片源版本 2，向量已是 v2 | 更新 0 行，保留 v2 | 更新 0 行，保留 v2 |
-| 图片源版本 2，向量仍为空 | 更新 1 行，把旧 v1 写到版本 2 | 更新 0 行，保持空，等待正确的 v2 |
-
-第二行的两组都满足向量为空，差异来自版本谓词。我们因此保留原子版本校验来阻止错版写回，用空值条件约束同版本首次发布。候选表只含 v1 时，按主键回表得到商品 7，按版本回表为空，补进 v2 后才重新得到商品 7。这个实验验证的是两个连接的确定性交错与版本过滤，候选数不足时还要按第 3.2 节继续取候选。
-
-### 3.7 日常办公：补传清晰票据后，金额又被旧的 OCR 结果改回
-
-**设计推演。** 若补传清晰照片后金额被旧 OCR 结果改回，先按附件版本、字段来源和审核时间查写入日志。可以把模型识别值与人工核定值分别存储，再绑定附件版本。同版重跑 OCR 只能更新识别字段，换附件后重新审核。拟验证旧结果晚到、同版重跑、迟到的旧审核请求三个场景。票据识别精度与审核流程仍需用实际样本验证。 [Google Cloud Document AI 的字段来源与页面位置](https://docs.cloud.google.com/document-ai/docs/handle-response)
+例如新模型即使输出维度相同，坐标空间也可能已经变了。上线前应分别检查新索引的回填完成率、追平位置和业务查询质量。若新模型只覆盖了部分商品，需要明确等到何时再切换，避免上线后把回填缺口误判为新模型质量下降。
 
 ## 四、复盘
 
-把这些实验写进同一份报告后，我们发现验证用例可以从独立的判断依据出发。事务看提交记录和重启后的行，搜索看符合条件的精确近邻，派生向量看源版本与模型版本。随后挑一个正常路径掩盖不了的反例，例如持久化完成但回包中断、最近行位于最后一个切片，或旧任务比新任务晚完成。
-
-这些依据也说明了哪些取舍可以交给应用。ANN 可以在明确的召回目标下少查一些候选，异步 AI 列可以在明确的时效约束下暂时缺少新向量。越权返回、读取未提交数据和旧任务覆盖新版本，则需要通过数据模型和执行条件直接约束。只有逐项说明允许的延迟与误差，性能数字才有可比较的含义。
+- 从回包猜提交状态，会被两个强杀时点的结果推翻。应在应用层留下可查询的业务操作号。
+- 从首轮耗时判断采用，会被确认轮推翻。先固定真值和门槛，再用相同负载复测。
+- 从写回正确推断立即可搜，会漏掉候选耗尽和切换窗口。需要分别验证版本条件、候选预算和消费者进度。
