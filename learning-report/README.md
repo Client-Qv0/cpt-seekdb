@@ -12,11 +12,11 @@
 
 几种索引解决的问题不同。主键索引回答“这条记录在哪里”，普通索引支持等值和范围等谓词，全文倒排索引从词找到文档，向量索引则帮助找到近邻候选。索引为查询节省工作，也会增加写入、存储与维护成本。更新类目要处理普通索引里的旧键，更新商品图则还要考虑派生向量及其索引何时跟上。 [seekdb 决赛分支的查询与索引示例](https://github.com/oceanbase/seekdb/blob/2026-competition-final/README.md)
 
-验证访问路径时，可以准备同一张商品表的两个过滤条件，一个只命中少数行，一个覆盖大部分行。用 `EXPLAIN` 确认是否命中索引、哪个算子负责过滤，再执行查询并采集实际访问行数和端到端时间。计划上的访问行数是估计值，如果它与实际相差很大，应检查统计信息和谓词相关性。比如雨具类目的库存分布可能与全表不同，用两个条件各自的平均比例相乘容易估错交集。 [CMU 15-445/645 查询优化讲义](https://15445.courses.cs.cmu.edu/fall2026/notes/15-optimization1.pdf) · [OceanSeek 向量索引执行计划示例](https://docs.oceanbase.com/oceanseek/vector-index-hints)
+验证访问路径时，可以准备同一张商品表的两个过滤条件，一个只命中少数行，一个覆盖大部分行。用 `EXPLAIN` 看优化器选了什么，再用运行时 profile 核对实际路径、访问行数和耗时。估计与实际相差很大时，应检查统计信息和谓词相关性。比如雨具类目的库存分布可能与全表不同，用两个条件各自的平均比例相乘容易估错交集。 [CMU 15-445/645 查询优化讲义](https://15445.courses.cs.cmu.edu/fall2026/notes/15-optimization1.pdf) · [OceanSeek 运行时统计](https://docs.oceanbase.com/oceanseek/display_profile)
 
 ### 1.2 写入、提交和恢复是不同的时点
 
-一个数据库可以先把变更追加到日志，再把内存中的状态整理成更适合长期读取的磁盘布局。写前日志（WAL）的原则是让用于恢复的日志先持久化，再允许对应数据页持久化，提交确认也要满足约定的持久化条件。检查点用于界定恢复可从哪里开始，缩短需要重放的日志范围。以 OceanBase 的 LSM 存储架构为例，写入先进入 MemTable，冻结后可转储为磁盘上的 SSTable，后续再合并多个版本的数据。加赛原型采用自己的追加日志和检查点，两者的具体实现不同。 [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [OceanBase 重做日志](https://docs.oceanbase.com/oceanbase-database/V4.4.2-redo-logs)
+一个数据库可以先把变更追加到日志，再把内存中的状态整理成更适合长期读取的磁盘布局。写前日志（WAL）的原则是让用于恢复的日志先持久化，再允许对应数据页持久化，提交确认也要满足约定的持久化条件。检查点为恢复保留已知状态。在 ARIES 中，分析可利用检查点的信息，而重做仍可能从早于检查点的脏页最早必要日志位置开始。以 OceanBase 的 LSM 存储架构为例，写入先进入 MemTable，冻结后可转储为磁盘上的 SSTable，后续再合并多个版本的数据。加赛原型采用自己的追加日志和检查点。 [ARIES 原论文](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf) · [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [OceanBase 重做日志](https://docs.oceanbase.com/oceanbase-database/V4.4.2-redo-logs)
 
 例如设备遥测连续写入、偶尔回查历史，先在内存聚合记录、再按批生成有序文件，可以把一部分零散写变成批量写。如果不同层级同时包含同一设备的数据，读取可能要访问多份有序文件，合并过程也会重写历史数据。压测时应记录合并前后每批写入的实际磁盘字节和读延迟。这样才能判断吞吐提升是否来自批量写，以及多付出了多少读写开销。 [O’Neil 等人的 LSM-Tree 原论文](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf)
 
@@ -46,9 +46,23 @@ ARIES 展示了一个需要区分日志与数据页的例子。它允许尚未�
 
 紧凑视图装不下时，MiniVectorDB 会按主键顺序扫描日志中的行。R1 开发时用 `strace` 观察到，50,000 行的测试表原先每次查询约发出 50,000 次 `pread64`。候选实现先暂存一批记录的位置，把文件内偏移连续或只有小间隔的记录合并到一次读取中，再从缓冲区切出每行，按原来的主键顺序交给查询执行。单个合并区间限制为 1 MiB，向前间隙上限为 64 KiB。按主键相邻的两行如果在日志中物理位置分散，就会更频繁地结束并重新开始读取区间。 [R1 实现与验证报告](https://github.com/Client-Qv0/cpt-seekdb/blob/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/REPORT.md)
 
-两类负载的结果分别读。50,000 行、128 维、100 次查询的大表测试没有设 cgroup 限额，两次基线耗时为 **8.46 s、9.04 s**，候选为 **5.15 s、4.87 s**。10,000 行、128 维、1,000 次查询的参考负载能使用紧凑视图，按归档的 20 对原始 JSON 重算，候选查询耗时的相对降幅中位数为 **3.72%**，在 **12/20** 对中更快。前一组展示了绕过视图时合并读的潜力，后一组衡量视图可用时的整段查询收益。 [20 对原始测量 JSON](https://github.com/Client-Qv0/cpt-seekdb/tree/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/reference)
+为了看物理布局会不会改变收益，我们对同一份 30,000 行块内乱序数据在 checkpoint 前后分别做了 6 对交替测量。归档记录两边 `(id, v)` 逐行相同，重排后向后跳从 743,200 次降到 0，合并段数从 750,350 降到 2,950。按照团队交接中列出的逐对耗时复算，R1 在重排前**慢 28.8%（0/6 更快）**，重排后**快 37.3%（6/6 更快）**。该结果对应这份数据和两种物理布局。 [布局与逐行比对摘要](https://github.com/Client-Qv0/cpt-seekdb/blob/ea68782a21f89b71a2d2301c54ac3bf1d1b17b8c/agent/conversation.json)
 
-R1 最初要检验的是，少发小读能否让整段查询明显变快。大表两次观测支持这个方向，紧凑视图命中时的 20 对结果则只在 12 对中更快。两组负载和资源设置不同，不能据此单独量化视图的影响。我们把结论收窄到实际路径和布局，并把 R1 保留为独立候选。评估采用条件时，应记录合并区间长度、实际读取字节和请求耗时，分别覆盖视图命中和绕过视图的路径。
+<details>
+<summary>复算 30k 布局对照：团队交接记录中的六对耗时</summary>
+
+单位为 ms，每行按列与同一布局下的对应行配对，以 `100 × (1 − 候选 / 基线)` 逐对计算，取中位数。表中保留早期端到端配对口径。恢复和 checkpoint 成本由后续复测单独记录，未从这些逐轮值中统一扣减。公开版本可核对布局与逻辑等价性，逐对耗时来自团队交接记录，原始计时日志的独立归档目前缺失。
+
+| 布局与构建 | 1 | 2 | 3 | 4 | 5 | 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| checkpoint 前 · 基线 | 2790 | 2829 | 2961 | 2885 | 2795 | 2796 |
+| checkpoint 前 · R1 | 3629 | 3496 | 3534 | 3680 | 3697 | 3738 |
+| checkpoint 后 · 基线 | 2646 | 2748 | 2750 | 2730 | 2764 | 2602 |
+| checkpoint 后 · R1 | 1697 | 1831 | 1674 | 1631 | 1709 | 1654 |
+
+</details>
+
+同一逻辑数据仅改变物理布局后，候选从落后变为领先，因此采用判断必须考虑具体扫描路径与布局。我们保留 R1 为独立候选。作为补充，10,000 行参考负载命中紧凑视图，20 对原始 JSON 的查询耗时降幅中位数为 **3.72%**，候选 **12/20** 对更快。 [10k 参考负载的 20 对原始测量 JSON](https://github.com/Client-Qv0/cpt-seekdb/tree/f533e0402eedc54af0392cd14c20594d771f9b88/validation/r1-coalesced-scan-li-20261113/reference)
 
 ### 1.5 日常办公：报销提交超时，重复点击产生两张单
 
@@ -90,11 +104,13 @@ IVF 则先按聚类中心把向量分桶，查询时只探测一部分相关桶�
 
 宽度 1 和宽度 2 都返回这个顺序，距离与独立参考逐位一致。诊断计数也确认宽度 1 未进入并行路径，宽度 2 进入了一次。这个用例同时检查了末尾候选是否漏扫、跨切片的等距行是否按主键决胜，以及测试确实走到了目标路径。如果每片按同一全序保留本地前 K 名，片内未入选的行前面已经至少有 K 个更优候选，因此它也不可能进入全局前 K。实现还需保证各片候选覆盖完整，且剪枝规则保留可能胜出的行。 [加赛最后一次提测的实验材料](https://github.com/Client-Qv0/cpt-seekdb/blob/813a59ac4f08a9e47712913d2463e4a29c571b5e/agent/conversation.json)
 
+**合并层小实验。** 原用例的等距候选恰好前片主键更小，因此错误地按片序决胜也可能通过。把距离为 1 的主键 40 放在前片，主键 20 放在后片，将 K 设为 1。Python 对照中，仅按距离合并返回 40，按 `(距离, 主键)` 合并返回 20。这样能单独检验并列决胜；输入是人工排列的切片，结论限于合并层模型。 [脚本和输出](#sqlite-reproduction)
+
 ### 2.4 Recall、QPS 和 P99 要在同一负载下读
 
-对每条合格集合非空的查询，先对满足过滤条件且对查询可见的记录计算精确 TopK，再比较近似结果命中了多少个不同的真值 ID。设合格记录数为 $N$，分母取 `min(K, N)`。例如真值为 `{C, D}`，返回 `{C, E}`，命中率为 1/2。如果 E 违反过滤条件，还要记录正确性失败。遇到空集合，则另测引擎是否正确返回空结果。Recall 衡量对所选度量下精确近邻的复现程度。用户是否觉得搜出的商品合适，需要另用相关性标注来判断。
+本文的加赛对照采用严格 ID Recall。先在合格且可见的记录中按「距离、主键」计算真值 TopK，再数近似结果命中了多少个不同的真值 ID，分母为 `min(K, N)`。若 K=1 且 A、B 等距，主键规则选 A，那么返回 B 的严格 ID Recall 为 0；使用距离阈值的评估可以把 B 算作命中。空集合单测是否正确返回空，违反过滤条件单记为正确性失败。用户是否觉得搜出的商品合适，还需要相关性标注。 [ANN-Benchmarks 的召回口径](https://arxiv.org/html/1807.05614#S2.SS1)
 
-QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延迟以内完成。增大索引搜索宽度可能提高 Recall，同时增加计算量和排队时间。有过滤和无过滤应分开报告。比较不同方案时固定数据、距离度量、K、查询集、并发和预热口径，分档纳入常见和稀有类目，再在同一负载上并列给出三个指标。测试先在相同并发下比较延迟和吞吐，再逐步提高并发，观察在指定 P99 上限下能支撑多少 QPS。还可以扫描搜索宽度或探测桶数，绘制 Recall 与吞吐的曲线，从满足召回要求的配置中选择资源与延迟代价合适的一组。 [ANN-Benchmarks 论文](https://arxiv.org/abs/1807.05614)
+QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延迟以内完成。增大索引搜索宽度可能提高 Recall，同时增加计算和排队。比较时固定数据、距离度量、K、查询集、预热和发压方式，分开报告有过滤和无过滤。固定到达速率时，可同时观察成功 QPS、超时率和 P99；按固定并发数发压时，慢请求会延迟下一次发送，要注明这种闭环口径。再扫描搜索宽度或探测桶数，从满足召回要求的配置中比较资源和延迟代价。 [ANN-Benchmarks 论文](https://arxiv.org/abs/1807.05614)
 
 以企业文档为例，可以把查询按三种意图分组：查精确料号、用自然语言查故障描述、按权限查特定文档集。第一组适合检验关键词匹配，第二组可以检验表述变化下的语义检索，第三组还要检查权限违规是否为零。先比较全文、向量和融合三条路径，再在人工分级标注上报告 nDCG@K，检查更相关的文档是否排得更靠前。ANN 的 Recall@K 仍用同度量的精确近邻计算。这样的分组可以解释为什么一个索引的近邻召回提高了，最终找到正确手册的比例却未必同步提高。 [BEIR 跨数据集检索评测论文](https://datasets-benchmarks-proceedings.neurips.cc/paper_files/paper/2021/hash/65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html)
 
@@ -119,7 +135,7 @@ QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延�
 | 聚合查询 QPS 中位数，对照 → 候选 | 8,973.9 → 9,236.0 | 8,864.6 → 9,115.7 |
 | 完整有序回包摘要一致 | 20/20 | 20/20 |
 
-这里的 QPS 是 1,000 条查询除以两类查询阶段的累计耗时，范围只包括已计时的查询，不含写入、准备阶段或并发饱和测试。该归档保存的是每组累计耗时，无法还原逐请求 P50/P99。回包摘要证明候选与基线一致，这组未逐请求对独立真值计算 Recall。优化目标是精确模式的粗筛成本，因此未对 ANN 参数做扫描。第 2.3 节的独立真值校验属于另一组正确性实验。
+这里的 QPS 是 1,000 条查询除以两类查询阶段的累计耗时，范围只包括已计时的查询，不含写入、准备阶段或并发饱和测试。归档可复算这些统计，完整复跑还需要本地保存的候选补丁与 benchmark 驱动。确认轮另有旧基线运行，两轮差异的原因仍待定位。累计耗时无法还原逐请求 P50/P99。回包摘要证明候选与基线一致，这组未逐请求对独立真值计算 Recall。优化目标是精确模式的粗筛成本，因此未对 ANN 参数做扫描。第 2.3 节的独立真值校验属于另一组实验。 [Q7 实验归档与环境](https://github.com/Client-Qv0/cpt-seekdb/blob/5228dbfd66aee4d9b8df57ce105fe193f08f3fab/validation/q7-survivor-mask-li-20261116/REPORT.md)
 
 遇到线上或集成环境中的慢查询，可以把这套方法迁移到可观测的查询阶段。先用固定输入复现，再查看实际过滤路径、候选数量、过滤时间和索引搜索时间，最后用同一请求集测端到端 P99。OceanSeek V4.6.3 的 `DISPLAY_PROFILE()` 提供路径、候选和各阶段耗时字段。并行线程的累计耗时可能高于查询墙钟，部分阶段耗时也互相包含，因此不应直接相加作为端到端结果。 [OceanSeek 向量查询的执行统计](https://docs.oceanbase.com/oceanseek/display_profile)
 
@@ -192,7 +208,7 @@ candidate-confirm,20,3181,52380706,60216405,51913905,60384104,51991407,58125804,
 | --- | --- |
 | 加赛回滚、进程强杀、并行 TopK | **加赛实测**，记录保存在最终提测 `813a59ac` 的材料中 |
 | R1 合并读和 Q7 幸存掩码 | **加赛实测**，独立候选。本节前的测量仅归属于各自负载和候选，R1 未合入最终提测版 |
-| 事务写回、乱序、回滚、删除重建、模型版本和陈旧候选 | **SQLite 小实验**，使用字符串和候选表模拟，完整脚本及输出见第 3.3 节 |
+| 事务写回、版本校验、租约重领、陈旧候选与切换位点 | **SQLite 小实验**，用字符串、候选表和有序变更表验证确定性交错，完整脚本及输出见第 3.3 节 |
 | Change Stream、HNSW 和语义索引 | **外部资料**，以官方产品资料和原论文为依据 |
 | 真实模型调度、索引追平和重建切换 | **设计推演**，给出待验证的边界与判据 |
 
@@ -219,7 +235,9 @@ OceanSeek 的语义索引文档给出了从图片 URL 自动生成向量、再�
 1. **提交源记录和任务。** 在同一数据库事务中更新图片引用和 `image_source_version`，并插入待处理任务。事务回滚时，两者一起撤销。任务记录包含商品主键、记录代次、图片源版本和目标模型版本。这个做法借鉴了事务发件箱，把待处理任务和业务更新一起持久化。 [Transactional Outbox](https://microservices.io/patterns/data/transactional-outbox.html)
 2. **在事务外计算。** 后台执行器读取已提交的任务，用对应版本的图片生成向量。任务处理可能超时或重试，完成顺序也可能不同于提交顺序。
 3. **在短事务里检查并发布。** 写回时原子检查当前记录仍存在，且记录代次、源版本和目标模型版本与任务相符。通过时才写入向量并更新状态。以这些字段组成的键去重，同一个任务重放只产生一份当前可用的结果。若任务表与向量表共用数据库事务，可原子提交结果和完成状态。
-4. **查询检查派生版本。** 如果索引独立刷新，结果回表时要按查询可见的源版本校验候选。向量已经写入但索引尚未覆盖时，可以等索引追上，也可以对满足过滤条件、已生成但尚未索引的少量记录做精确补查。回表校验会排除过期结果，是否补齐新结果取决于这项查询策略。
+4. **查询检查派生版本并继续取候选。** 回表时按同一查询快照检查代次、图片源版本、模型版本和业务过滤，结果按当前记录去重。候选淘汰后可继续索引内过滤或分批取候选。向量已经生成但尚未进索引时，再考虑等待或对未索引部分做精确补查。
+
+**候选被旧版本占满时也要补取。** 设索引按距离依次返回 A 旧版、B 当前版、A 当前版，两个当前向量都已在索引里，K 为 1。脚本中的最小对照显示，取一个再验版本会返回空，继续取下一个才能返回 B。这时只补查未入索引的行没有用。精确模式下，只有候选按最终全序到来或能证明剩余候选无法胜出，才能提前停止。ANN 模式可设置扩搜预算，耗尽时按接口约定回退或报告结果不完整。 [模型对照与运行输出](#sqlite-reproduction)
 
 例如商品先提交图片 `v1`，再提交 `v2`，而 `v2` 的任务先算完。此时写入 `v2` 后，即使 `v1` 任务返回，它在条件写回时也会因为源版本不匹配被拒绝。如果商品删除后又用同一主键创建，新的记录代次与旧任务不同，即使源版本号重新从 1 开始也不会误认。模型升级同样要按版本隔离向量和索引，查询使用与该索引相匹配的模型。
 
@@ -244,28 +262,31 @@ WHERE id = ? AND generation = ? AND image_source_version = ?
 | 检查 | SQLite 本地实测 |
 | --- | --- |
 | 对照组仅按商品主键更新 | v2 已写入后执行 v1，当前派生值被覆盖为 v1 |
-| 按主键、代次和版本更新 | v2 更新 1 行，迟到的 v1 更新 0 行，当前派生值为 v2 |
+| 按主键、代次和版本更新 | v2 更新 1 行，迟到的 v1 更新 0 行，v2 为 `done`，v1 为 `stale` 且不能再领取 |
 | 更新至 v3 后回滚 | 商品仍为 v2，v3 任务行数为 0 |
 | 删除后用同一主键重建 | 新记录代次为 2，旧代次任务更新 0 行，新记录的派生值仍为空 |
 | 源版本相同、目标模型升级 | 旧模型任务更新 0 行 |
 | 写回提交后让工作进程直接退出，再重开数据库重放 | 重放更新 0 行，首次提交的派生值和任务完成状态都可读 |
+| 领取后未完成，关闭连接再重开，推进模拟时钟 | 到期前无法重领。到期后尝试号从 1 增至 2，旧尝试更新 0 行，新尝试更新 1 行 |
 
-实验支持的是单库事务中的版本校验和幂等发布。检索可见性、真实模型耗时和多执行器下的调度仍需在实际索引环境测量。
+实验验证了单库事务中的版本校验、任务终态和过期租约重领。真实模型调用、多 worker 调度和实际向量索引的可见性仍需在目标环境验证。
 
 <a id="sqlite-reproduction"></a>
 
 <details>
-<summary>复核第 3.3 和 3.6 节：完整 SQLite 脚本与运行输出</summary>
+<summary>复核版本校验、任务租约、索引交接和 TopK 对照</summary>
 
-将代码保存为 `sqlite_reproduce.py`，执行 `python sqlite_reproduce.py`。脚本用 Python 标准库，在临时磁盘数据库中检查表格里的结果。最后三行对应第 3.6 节。
+将代码保存为 `sqlite_reproduce.py`，执行 `python sqlite_reproduce.py`。脚本使用 Python 标准库和临时 SQLite 数据库。租约时间为可控的测试时钟，两连接用确定的语句顺序复现交错，索引用候选表和有序变更表模拟。
 
 ```python
-"""Reproduce the SQLite observations in sections 3.3 and 3.6."""
+"""Reproduce the report's deterministic SQLite and TopK counterexamples."""
 import os
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from heapq import merge
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -273,7 +294,8 @@ SCHEMA = """
 CREATE TABLE product(id INTEGER PRIMARY KEY, generation INTEGER,
     image_source_version INTEGER, model_version INTEGER, image_vector TEXT);
 CREATE TABLE task(id INTEGER, generation INTEGER, image_source_version INTEGER,
-    model_version INTEGER, state TEXT DEFAULT 'pending',
+    model_version INTEGER, state TEXT NOT NULL DEFAULT 'pending',
+    attempt INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(id, generation, image_source_version, model_version));
 """
 PUBLISH = """
@@ -281,23 +303,40 @@ UPDATE product SET image_vector = ? WHERE id = ? AND generation = ?
   AND image_source_version = ? AND model_version = ? AND image_vector IS NULL
 """
 CURRENT = "SELECT generation, image_source_version, model_version, image_vector FROM product"
-V1, V2, V3, RECREATED, NEW_MODEL = (
-    (7, 1, 1, 1), (7, 1, 2, 1), (7, 1, 3, 1), (7, 2, 1, 1), (7, 2, 1, 2)
+TASK_KEY = "id=? AND generation=? AND image_source_version=? AND model_version=?"
+V1, V2, V3, BEFORE_DELETE, RECREATED, NEW_MODEL = (
+    (7, 1, 1, 1), (7, 1, 2, 1), (7, 1, 3, 1), (7, 1, 4, 1), (7, 2, 4, 1), (7, 2, 4, 2)
 )
 
 
 def stage(db, key):
     db.execute("INSERT OR REPLACE INTO product VALUES (?, ?, ?, ?, NULL)", key)
-    db.execute("INSERT INTO task VALUES (?, ?, ?, ?, 'pending')", key)
+    db.execute("INSERT INTO task(id,generation,image_source_version,model_version) VALUES (?,?,?,?)", key)
 
 
-def publish(db, key, value):
+def claim(db, key, now):
     with db:
+        row = db.execute(f"""UPDATE task SET state='running', attempt=attempt+1, lease_until=?
+            WHERE {TASK_KEY} AND (state='pending' OR (state='running' AND lease_until<=?))
+            RETURNING attempt""", (now+10, *key, now)).fetchone()
+    return row[0] if row else None
+
+
+def publish(db, key, attempt, now, value):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        owned = db.execute(f"""SELECT 1 FROM task WHERE {TASK_KEY}
+            AND state='running' AND attempt=? AND lease_until>?""", (*key, attempt, now)).fetchone()
+        if not owned:
+            return 0
         rows = db.execute(PUBLISH, (value, *key)).rowcount
-        if rows:
-            db.execute("""UPDATE task SET state = 'done' WHERE id = ?
-                AND generation = ? AND image_source_version = ? AND model_version = ?""", key)
+        current = db.execute(f"SELECT 1 FROM product WHERE {TASK_KEY}", key).fetchone()
+        db.execute(f"UPDATE task SET state=? WHERE {TASK_KEY}", ("done" if current else "stale", *key))
     return rows
+
+
+def state(db, key):
+    return db.execute(f"SELECT state FROM task WHERE {TASK_KEY}", key).fetchone()[0]
 
 
 def transaction_cases(path):
@@ -305,12 +344,16 @@ def transaction_cases(path):
         assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
         db.execute("PRAGMA synchronous=FULL")
         db.executescript(SCHEMA)
-        for key in (V1, V2):
-            with db:
-                stage(db, key)
-        assert (publish(db, V2, "v2"), publish(db, V1, "v1")) == (1, 0)
+        with db:
+            stage(db, V1)
+        assert claim(db, V1, 0) == 1
+        with db:
+            stage(db, V2)
+        assert claim(db, V2, 1) == 1
+        assert (publish(db, V2, 1, 2, "v2"), publish(db, V1, 1, 2, "v1")) == (1, 0)
         assert db.execute(CURRENT).fetchone() == (1, 2, 1, "v2")
-        print("out_of_order: affected=1,0; vector=v2")
+        assert (state(db, V2), state(db, V1), claim(db, V1, 20)) == ("done", "stale", None)
+        print("out_of_order: affected=1,0; vector=v2; v2=done; v1=stale; reused=None")
         db.execute("SAVEPOINT control")
         db.execute("UPDATE product SET image_vector='v1' WHERE id=7")
         assert db.execute(CURRENT).fetchone()[-1] == "v1"
@@ -325,22 +368,45 @@ def transaction_cases(path):
         assert db.execute("SELECT count(*) FROM task WHERE image_source_version=3").fetchone() == (0,)
         print("rollback: source=2; vector=v2; v3_tasks=0")
         with db:
+            stage(db, BEFORE_DELETE)
+        assert claim(db, BEFORE_DELETE, 0) == 1
+        with db:
             db.execute("DELETE FROM product WHERE id=7")
             stage(db, RECREATED)
-        assert publish(db, V1, "old_generation") == 0
-        assert db.execute(CURRENT).fetchone() == (2, 1, 1, None)
+        assert publish(db, BEFORE_DELETE, 1, 2, "old_generation") == 0
+        assert state(db, BEFORE_DELETE) == "stale"
+        assert db.execute(CURRENT).fetchone() == (2, 4, 1, None)
         print("recreate: affected=0; generation=2; vector=NULL")
+        assert claim(db, RECREATED, 0) == 1
         with db:
             stage(db, NEW_MODEL)
-        assert publish(db, RECREATED, "old_model") == 0
+        assert publish(db, RECREATED, 1, 2, "old_model") == 0
+        assert state(db, RECREATED) == "stale"
         print("model_switch: old_model_affected=0")
     child = subprocess.run([sys.executable, __file__, "--commit-and-exit", str(path)])
     assert child.returncode == 19
     with closing(sqlite3.connect(path)) as db:
-        assert publish(db, NEW_MODEL, "duplicate") == 0
+        assert publish(db, NEW_MODEL, 1, 2, "duplicate") == 0
         assert db.execute(CURRENT).fetchone()[-1] == "new_model"
         assert db.execute("SELECT state FROM task WHERE model_version=2").fetchone() == ("done",)
     print("process_exit: exit=19; replay_affected=0; vector=new_model; task=done")
+
+
+def lease_cases(path):
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(SCHEMA)
+        with db:
+            stage(db, V1)
+        assert claim(db, V1, 0) == 1
+        assert claim(db, V1, 9) is None
+    with closing(sqlite3.connect(path)) as db:
+        assert claim(db, V1, 10) == 2
+        assert publish(db, V1, 1, 11, "late_worker") == 0
+        assert state(db, V1) == "running"
+        assert publish(db, V1, 2, 11, "reclaimed") == 1
+        assert claim(db, V1, 21) is None
+        assert state(db, V1) == "done"
+    print("lease_reclaim: first=1; before_expiry=None; next=2; old_affected=0; new_affected=1")
 
 
 def connection_cases(path):
@@ -348,18 +414,20 @@ def connection_cases(path):
             closing(sqlite3.connect(path, isolation_level=None)) as worker:
         assert front.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
         front.executescript(SCHEMA)
-        for guarded in (False, True):
-            front.executescript("DELETE FROM product; INSERT INTO product VALUES (7,1,1,1,NULL);")
-            assert worker.execute(CURRENT).fetchone() == (1, 1, 1, None)
-            assert not worker.in_transaction
-            front.execute("UPDATE product SET image_source_version=2, image_vector='v2' WHERE id=7")
-            sql = PUBLISH if guarded else "UPDATE product SET image_vector=? WHERE id=?"
-            params = ("v1", *V1) if guarded else ("v1", 7)
-            rows = worker.execute(sql, params).rowcount
-            current = front.execute(CURRENT).fetchone()
-            assert (rows, current[-1]) == ((0, "v2") if guarded else (1, "v1"))
-            assert current[1] == 2
-            print(f"two_connections: guarded={guarded}; affected={rows}; source=2; vector={current[-1]}")
+        for initial in ("v2", None):
+            for guarded in (False, True):
+                front.executescript("DELETE FROM product; INSERT INTO product VALUES (7,1,1,1,NULL);")
+                assert worker.execute(CURRENT).fetchone() == (1, 1, 1, None)
+                assert not worker.in_transaction
+                front.execute("UPDATE product SET image_source_version=2, image_vector=? WHERE id=7", (initial,))
+                weak = "UPDATE product SET image_vector=? WHERE id=? AND image_vector IS NULL"
+                sql, params = (PUBLISH, ("v1", *V1)) if guarded else (weak, ("v1", 7))
+                rows = worker.execute(sql, params).rowcount
+                current = front.execute(CURRENT).fetchone()
+                expected = (1, "v1") if initial is None and not guarded else (0, initial)
+                assert current[1] == 2 and (rows, current[-1]) == expected
+                print(f"two_connections: initial={initial}; guarded={guarded}; affected={rows}; vector={current[-1]}")
+        front.execute("UPDATE product SET image_vector='v2' WHERE id=7")
         front.executescript("""CREATE TABLE candidate AS SELECT id, generation,
             image_source_version, model_version FROM product WHERE 0;
             INSERT INTO candidate VALUES (7,1,1,1);""")
@@ -373,31 +441,123 @@ def connection_cases(path):
         print("index_stub: id_only=[7]; version_checked=[]; after_refresh=[7]")
 
 
+def topk_cases():
+    front, back = [(1, 40), (2, 10)], [(1, 20), (2, 30)]
+    wrong = list(islice(merge(front, back, key=lambda row: row[0]), 1))
+    correct = list(islice(merge(front, back), 1))
+    assert (wrong, correct) == ([(1, 40)], [(1, 20)])
+    print("tie_merge: distance_only=[40]; distance_and_id=[20]")
+
+    ranked = [(1, "A", 1), (2, "B", 1), (3, "A", 2)]
+    current = {"A": 2, "B": 1}
+    post_filter = [name for _, name, rev in ranked[:1] if rev == current[name]]
+    refill = list(islice((name for _, name, rev in ranked if rev == current[name]), 1))
+    assert (post_filter, refill) == ([], ["B"])
+    print("stale_topk: filter_only=[]; continue_candidates=['B']")
+
+
+def commit_change(db, seq, value):
+    with db:
+        db.execute("UPDATE source SET value=?", (value,))
+        db.execute("INSERT INTO changes VALUES (?,?)", (seq, value))
+
+
+def catch_up(db, generation, head):
+    cursor, = db.execute("SELECT seq FROM progress WHERE name=?", (generation,)).fetchone()
+    events = db.execute("SELECT seq,value FROM changes WHERE seq>? AND seq<=? ORDER BY seq",
+                        (cursor, head)).fetchall()
+    assert [seq for seq, _ in events] == list(range(cursor+1, head+1))
+    for seq, value in events:
+        db.execute("UPDATE index_view SET value=? WHERE name=?", (value, generation))
+        db.execute("UPDATE progress SET seq=? WHERE name=?", (seq, generation))
+
+
+def index_cutover_cases(path):
+    active_view = """SELECT route.name, progress.seq, index_view.value FROM route
+        JOIN progress USING(name) JOIN index_view USING(name)"""
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(path)) as index:
+        assert source.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        index.executescript("""
+            CREATE TABLE source(value TEXT);
+            CREATE TABLE changes(seq INTEGER PRIMARY KEY, value TEXT);
+            CREATE TABLE progress(name TEXT PRIMARY KEY, seq INTEGER);
+            CREATE TABLE index_view(name TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE route(name TEXT);
+            INSERT INTO source VALUES('v1');
+            INSERT INTO index_view VALUES('old','v1'), ('new','v1');
+            INSERT INTO progress VALUES('old',0), ('new',0);
+            INSERT INTO route VALUES('old');
+        """)
+        commit_change(source, 1, "v2")
+        with index:
+            catch_up(index, "new", 1)
+        assert index.execute("SELECT seq FROM progress WHERE name='new'").fetchone() == (1,)
+        commit_change(source, 2, "v3")   # W+1 arrives after the readiness check.
+        assert source.execute("SELECT value FROM source").fetchone() == ("v3",)
+
+        index.execute("BEGIN IMMEDIATE")
+        index.execute("UPDATE route SET name='new'")
+        assert index.execute(active_view).fetchone() == ("new", 1, "v2")
+        index.rollback()
+        print("cutover_control: switch_at_W=1; source=v3; active_value=v2")
+
+        with index:
+            index.execute("BEGIN IMMEDIATE")
+            head, = index.execute("SELECT max(seq) FROM changes").fetchone()
+            assert head == 2
+            catch_up(index, "new", head)
+            index.execute("UPDATE route SET name='new'")
+        assert source.execute(active_view).fetchone() == ("new", 2, "v3")
+        print("cutover: checked_W=1; locked_head=2; active=new; cursor=2; value=v3")
+        commit_change(source, 3, "v4")
+        assert source.execute(active_view).fetchone() == ("new", 2, "v3")
+    with closing(sqlite3.connect(path)) as index:
+        with index:
+            index.execute("BEGIN IMMEDIATE")
+            active, = index.execute("SELECT name FROM route").fetchone()
+            head, = index.execute("SELECT max(seq) FROM changes").fetchone()
+            catch_up(index, active, head)
+        assert index.execute(active_view).fetchone() == ("new", 3, "v4")
+    print("cutover_reopen: active=new; cursor=3; value=v4")
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--commit-and-exit":
         db = sqlite3.connect(sys.argv[2])
         db.execute("PRAGMA synchronous=FULL")
-        assert publish(db, NEW_MODEL, "new_model") == 1
+        assert claim(db, NEW_MODEL, 0) == 1
+        assert publish(db, NEW_MODEL, 1, 2, "new_model") == 1
         os._exit(19)
     print(f"SQLite {sqlite3.sqlite_version}")
     with TemporaryDirectory() as folder:
         transaction_cases(Path(folder) / "transactions.sqlite")
+        lease_cases(Path(folder) / "leases.sqlite")
         connection_cases(Path(folder) / "interleaving.sqlite")
+        topk_cases()
+        index_cutover_cases(Path(folder) / "cutover.sqlite")
 ```
 
 本次运行输出如下。
 
 ```text
 SQLite 3.50.4
-out_of_order: affected=1,0; vector=v2
+out_of_order: affected=1,0; vector=v2; v2=done; v1=stale; reused=None
 id_only_control: vector=v1; savepoint restored v2
 rollback: source=2; vector=v2; v3_tasks=0
 recreate: affected=0; generation=2; vector=NULL
 model_switch: old_model_affected=0
 process_exit: exit=19; replay_affected=0; vector=new_model; task=done
-two_connections: guarded=False; affected=1; source=2; vector=v1
-two_connections: guarded=True; affected=0; source=2; vector=v2
+lease_reclaim: first=1; before_expiry=None; next=2; old_affected=0; new_affected=1
+two_connections: initial=v2; guarded=False; affected=0; vector=v2
+two_connections: initial=v2; guarded=True; affected=0; vector=v2
+two_connections: initial=None; guarded=False; affected=1; vector=v1
+two_connections: initial=None; guarded=True; affected=0; vector=None
 index_stub: id_only=[7]; version_checked=[]; after_refresh=[7]
+tie_merge: distance_only=[40]; distance_and_id=[20]
+stale_topk: filter_only=[]; continue_candidates=['B']
+cutover_control: switch_at_W=1; source=v3; active_value=v2
+cutover: checked_W=1; locked_head=2; active=new; cursor=2; value=v3
+cutover_reopen: active=new; cursor=3; value=v4
 ```
 
 </details>
@@ -406,35 +566,40 @@ index_stub: id_only=[7]; version_checked=[]; after_refresh=[7]
 
 **设计推演。**
 
-源事务提交后、模型调用前崩溃，重启可以从持久任务恢复。模型已经算完、向量尚未提交时，任务仍可重跑。如果向量和任务完成状态已经提交，但外部确认未送达，重放会再次检查版本和唯一键。这样可以允许一次任务被执行多次，同时只发布一份匹配当前版本的向量。本文考虑的是数据库状态的恢复，外部模型调用仍可能重复并产生额外开销。
+**任务怎样结束。** 持久任务从 `pending` 被领取为 `running`，原子设置租约截止时间和递增的尝试号。写回和续租都要核对持有的尝试号及未过期的租约。写回成功将结果和 `done` 一起提交。若已确认图片或记录代次不可能再匹配，持有当前租约的 worker 将任务置为 `stale`，使它退出领取集合。可重试错误回到待重试状态并设置下次运行时间，永久错误或超过重试上限进入 `failed` 并留存错误原因。worker 失联后，未到期的任务继续由原租约保护，到期后才能重新领取。第 3.3 节验证了过期重领和迟到 worker 无法发布，失败退避策略仍属设计。
 
-索引重建可以先在一个一致快照上扫描可用向量，再补齐快照之后的增删改，追到切换点后发布新索引。重建期间收到的删除和更新要一同追赶，否则切换后的候选集合可能遗漏新向量或包含已删除的记录。查询端仍要核对可见版本。新图片还没有可用向量时，本例允许保留商品的文本检索结果，并明确这一条商品暂时缺少当前图片的向量检索能力。
+源事务提交后、领取前进程退出，可以从持久的 `pending` 任务继续。已领取但写回事务没有提交时，等待租约到期即可重跑。结果与 `done` 已提交而确认丢失时，重放读取终态，不再发布第二份结果。模型调用可能重复，幂等边界是数据库内的结果发布。
 
-| 索引层待验证场景 | 观察点与通过条件 |
+**索引怎样切换。** 用一致快照和对应日志位置 `S` 启动新索引。它从 `S` 之后消费有序变更，持续保存「已经连续、持久应用到哪里」，记为 `W`。日志要保留到所有相关消费者都已安全越过。若索引和进度分属不同存储，只有确认索引变更落盘后才能推进进度，恢复重放须幂等。删除事件带记录代次，重放旧代次删除时只移除同代次条目。 [PostgreSQL 导出快照与逻辑变更流](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html#LOGICALDECODING-SNAPSHOTS)
+
+检查新索引已追到 `W` 后，仍可能有一次提交 `W+1` 赶在路由切换前。本文选择一个可验证的切换契约：发布前与源写入短暂串行，重新读取提交头部 `H`。新索引持久应用到 `H` 后，才原子发布新索引及其进度。尾部过长可先释放屏障并继续追赶。切换后由新索引的消费者从已持久的 `H` 之后继续读，进程重启也从这个位置续读。旧索引可等已接入的查询退出再回收。要求读到切换后某个提交的查询，需等待进度达到该提交，或合并尚未索引的变更。
+
+**SQLite 小实验。** 用两个连接和有序变更表固定交错。检查时 `W=1`，源连接随后提交 `W+1=2`，值变为 v3。直接切换的对照会读到 v2。加上切换事务后重新读取 `H=2`，应用并发布，立刻读到 v3。切换后源连接再提交序号 3，重开连接按持久路由和进度续读，得到 v4。该模型用一个 SQLite 事务覆盖变更应用、进度与路由，证据范围是这个交错。实际 seekdb 索引文件、崩溃期落盘协议和追平延迟仍待验证。 [切换对照脚本和输出](#sqlite-reproduction)
+
+| 目标环境的回归用例 | 通过条件 |
 | --- | --- |
-| 异步索引仍含旧版本或已删除的候选 | 查询按可见版本回表，旧版本或旧代次的候选被排除 |
-| 派生向量已发布，但索引尚未消费相应变更 | 记录索引追平前后的返回结果，验证等待、补查或暂缺三种策略各自的查询承诺 |
-| 源提交后强杀，或派生写回后、外部确认前强杀 | 重启后持久任务可恢复，重放后当前版本只对应一份可用结果，索引最终追平 |
-| 重建索引时继续更新和删除 | 切换时追平变更，按切换对应的快照对照精确扫描核验候选，再分别测量 ANN 的召回 |
+| 确认追到 `W` 后暂停切换，用独立会话提交 `W+1` | 比较源快照和新索引，切换时已纳入 `W+1`，切换后新增更新由新索引继续消费 |
+| 重建期间删除商品并以同一主键重建，再重放旧删除 | 新代次仍可检索，旧代次候选被过滤 |
+| 索引变更写入后、进度推进前中断 | 重开后能重放该变更，查询无重复，进度不越过遗漏事件 |
 
-实际验证时，除了检查最终向量，还应记录从源提交到能被向量检索命中的延迟，以及这段期间查询返回的记录版本。这能区分任务已经完成、索引已经更新与用户已经能够搜到这三个时点。
+这些测试应同时记录源提交位置、索引持久进度、实际命中和查询延迟，才能判断值写对了以后多久可以搜到。
 
 ### 3.5 引入新模型时怎样切换索引
 
 **设计推演。**
 
-换模型与日常换图的区别在于，整个集合的向量空间都可能变化。可以为新模型建独立索引，在一个快照上回填，持续接收此后的更新和删除。切换前用同一批带人工标注的查询比较新旧模型的检索质量，用各自空间里的精确真值检查 ANN 的近邻召回，并记录回填完成率、追平位置和查询 P99。切换时让查询编码器与索引作为一组生效。若部署时保留旧模型作为回退路径，还要确认旧索引仍在接收更新，或明确回退能提供哪个数据时点的结果。
+换模型时，整个集合的向量空间都可能变化。派生表可以用 `(商品 ID, 代次, 图片源版本, 模型版本)` 做键，让新旧向量和各自的索引并存。双运行期间，源更新和删除应用到两套目标。切换前用同一批带人工标注的查询比较新旧模型的检索质量，用各自空间里的精确真值检查 ANN 召回，并记录回填进度和查询 P99。切换时让查询编码器与索引成对生效。旧索引若用于回退，需确认它持续接收了更新，或明确可回退到的状态。第 3.3 节用的是单槽模型，只验证了旧模型任务被拒绝，两套向量并存仍是设计。
 
 ### 3.6 开发中遇到的问题：读时版本正确，写回时源记录已经变更
 
-**SQLite 小实验。** 初始假设是，任务开始时读到正确版本，算完就可以按主键写回。两个连接按确定的顺序执行：工作连接读到代次 1、图片源版本 1、模型版本 1，结束读语句。前台连接随后提交图片源版本 2 和派生值 v2，工作连接再尝试写回手里的 v1。每次对照前都重置初始状态。 [完整复现脚本和运行输出](#sqlite-reproduction) · [SQLite WAL 与连接隔离](https://www.sqlite.org/isolation.html)
+**SQLite 小实验。** 上一版让前台提交图片源版本 2 时同时填入派生值 v2。我们把条件弱化到只验主键和 `image_vector IS NULL` 后，发现仍然更新 0 行，因此原对照无法确定版本谓词是否起作用。这次增加实际异步路径的状态：工作连接先读到版本 1 并结束读语句，前台提交版本 2，但新向量仍为空。随后工作连接尝试写回手中的旧向量 v1。每次对照前重置数据。 [完整复现脚本和运行输出](#sqlite-reproduction) · [SQLite WAL 与连接隔离](https://www.sqlite.org/isolation.html)
 
-| 写回方式 | 影响行数 | 最终看到的源版本与派生值 |
-| --- | ---: | --- |
-| 任务开始时查版本，返回后只按主键写回 | 1 | 源版本 2，派生值 v1 |
-| 在同一条 UPDATE 中核对主键、代次、源版本、模型版本和未发布状态 | 0 | 源版本 2，派生值 v2 |
+| 工作连接写回时，前台已提交的状态 | 主键 + 向量为空 | 加上代次、图片源版本、模型版本 |
+| --- | --- | --- |
+| 图片源版本 2，向量已是 v2 | 更新 0 行，保留 v2 | 更新 0 行，保留 v2 |
+| 图片源版本 2，向量仍为空 | 更新 1 行，把旧 v1 写到版本 2 | 更新 0 行，保持空，等待正确的 v2 |
 
-第一种写法让 v2 的行显示 v1 的派生值，说明任务开始时的检查无法约束发布时的状态。我们把检查放进写回语句，并把相同的版本身份用于回表校验。候选表只含 v1 时，按主键回表得到商品 7，按版本回表结果为空。候选表补进 v2 后才重新得到商品 7。实验覆盖的是两个连接的确定性交错和用表模拟的索引候选。实际索引的追平时间，以及「暂缺、等待、补查」对尾延迟和结果完整性的影响，需要在目标环境验证。
+第二行的两组都满足向量为空，差异来自版本谓词。我们因此保留原子版本校验来阻止错版写回，用空值条件约束同版本首次发布。候选表只含 v1 时，按主键回表得到商品 7，按版本回表为空，补进 v2 后才重新得到商品 7。这个实验验证的是两个连接的确定性交错与版本过滤，候选数不足时还要按第 3.2 节继续取候选。
 
 ### 3.7 日常办公：补传清晰票据后，金额又被旧的 OCR 结果改回
 
