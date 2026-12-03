@@ -33,7 +33,7 @@
 
 验证访问路径时，可以准备同一张商品表的两个过滤条件，一个只命中少数行，一个覆盖大部分行。用 `EXPLAIN` 看优化器选了什么，再用运行时 profile 核对实际路径、访问行数和耗时。估计与实际相差很大时，应检查统计信息和谓词相关性。比如雨具类目的库存分布可能与全表不同，用两个条件各自的平均比例相乘容易估错交集。 [CMU 15-445/645 查询优化讲义](https://15445.courses.cs.cmu.edu/fall2026/notes/15-optimization1.pdf) · [OceanSeek 运行时统计](https://docs.oceanbase.com/oceanseek/display_profile)
 
-同一快照上执行同一条精确 SQL，若排序和并列决胜规则已确定，两条访问路径可以有不同的读入行数、打分次数和中间候选集合，最终有序结果应相同。三行 SQLite 对照中，按「有货、距离升序、同距按 ID 升序」取第一条，强制走库存索引或距离索引都得到 ID 2。把 LIMIT 提到库存过滤之前才返回空集：全表最近的那条恰好缺货。 [访问路径对照脚本](#sqlite-reproduction)
+同一快照上执行同一条精确 SQL，若排序和并列决胜规则已确定，两条访问路径可以有不同的读入行数、打分次数和中间候选集合，最终有序结果应相同。SQLite 对照中，有货的 ID 2 和 3 距离相等，距离索引内同距项按 ID 降序。明确写 `ORDER BY distance, id` 后，两条路径都返回 `[2, 3]`，Top1 都是 2。仅按距离排序时，本次库存索引路径先返回 2，距离索引路径先返回 3。若把 LIMIT 提到库存过滤之前，则返回空集，因为全表最近的一条缺货。 [访问路径对照脚本](#sqlite-reproduction)
 
 ### 1.2 写入、提交和恢复是不同的时点
 
@@ -450,16 +450,24 @@ def access_path_cases():
             CREATE TABLE item(id INTEGER PRIMARY KEY, stock INTEGER, distance INTEGER);
             INSERT INTO item VALUES (1,0,1),(2,1,2),(3,1,2);
             CREATE INDEX by_stock ON item(stock);
-            CREATE INDEX by_distance ON item(distance,id);
+            CREATE INDEX by_distance ON item(distance,id DESC);
         """)
+        distance_only_top1 = {}
         for name in ("by_stock", "by_distance"):
-            sql = f"SELECT id FROM item INDEXED BY {name} WHERE stock=1 ORDER BY distance,id LIMIT 1"
-            assert any(name in row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql))
-            assert db.execute(sql).fetchall() == [(2,)]
+            base_sql = f"SELECT id FROM item INDEXED BY {name} WHERE stock=1"
+            ordered = base_sql + " ORDER BY distance,id"
+            assert any(name in row[3] for row in db.execute("EXPLAIN QUERY PLAN " + ordered))
+            assert db.execute(ordered + " LIMIT 2").fetchall() == [(2,), (3,)]
+            assert db.execute(ordered + " LIMIT 1").fetchall() == [(2,)]
+            # With no tie-breaker, the first ID is an observation, not an SQL guarantee.
+            distance_only_top1[name] = db.execute(
+                base_sql + " ORDER BY distance LIMIT 1"
+            ).fetchone()[0]
         wrong = db.execute("""SELECT id FROM
             (SELECT id,stock FROM item ORDER BY distance,id LIMIT 1) WHERE stock=1""").fetchall()
         assert wrong == []
-        print("exact_sql: by_stock=[2]; by_distance=[2]; limit_before_filter=[]")
+        print(f"exact_sql: both_ordered=[2,3]; both_top1=2; "
+              f"distance_only_top1={distance_only_top1}; limit_before_filter=[]")
 
 
 def reader_snapshot_case(path):
@@ -481,14 +489,22 @@ def reader_snapshot_case(path):
         assert writer.execute(scan).fetchone() == ("B",)
         newer = writer.execute(all_candidates).fetchall()
         assert newer == [("B",1), ("A",2)]
-        accepted = [key for key, revision in newer if reader.execute(
-            "SELECT 1 FROM source WHERE id=? AND rev=?", (key,revision)).fetchone()]
-        assert accepted == ["B"]                        # Every latest entry was checked.
-        assert reader.execute(all_candidates).fetchall() == [("A",1), ("B",1)]
+        same_snapshot = reader.execute(all_candidates).fetchall()
+        assert same_snapshot == [("A",1), ("B",1)]
+
+        def checked_ids(candidates):
+            return [key for key, revision in candidates if reader.execute(
+                "SELECT 1 FROM source WHERE id=? AND rev=?", (key,revision)).fetchone()]
+
+        latest_checked = checked_ids(newer)
+        same_checked = checked_ids(same_snapshot)
+        assert latest_checked == ["B"]  # Every latest entry was checked.
+        assert same_checked == ["A", "B"] and same_checked[0] == "A"
         assert reader.execute(scan).fetchone() == ("A",) # Snapshot scan recovers the true winner.
         reader.rollback()
         assert reader.execute(scan).fetchone() == ("B",)
-        print("reader_snapshot: exact_S=A; latest_top1=B; latest_checked_in_S=[B]; scan_S=A; fresh=B")
+        print("reader_snapshot: exact_S=A; latest_checked_in_S=[B]; "
+              "same_checked_in_S=[A,B]; same_top1=A; scan_S=A; fresh=B")
 
 
 def topk_cases():
@@ -625,8 +641,8 @@ cutover_reopen: barrier=False; active=new; cursor=3; value=v4
 cutover: barrier=True; read_H=2; seq3_before_route=SQLITE_BUSY; source_at_switch=v3; cursor=2; indexed=v3
 cutover_retry: seq3_after_route=committed
 cutover_reopen: barrier=True; active=new; cursor=3; value=v4
-exact_sql: by_stock=[2]; by_distance=[2]; limit_before_filter=[]
-reader_snapshot: exact_S=A; latest_top1=B; latest_checked_in_S=[B]; scan_S=A; fresh=B
+exact_sql: both_ordered=[2,3]; both_top1=2; distance_only_top1={'by_stock': 2, 'by_distance': 3}; limit_before_filter=[]
+reader_snapshot: exact_S=A; latest_checked_in_S=[B]; same_checked_in_S=[A,B]; same_top1=A; scan_S=A; fresh=B
 ```
 
 </details>
@@ -648,9 +664,9 @@ reader_snapshot: exact_S=A; latest_top1=B; latest_checked_in_S=[B]; scan_S=A; fr
 
 切换完成后，后续查询仍可能要求读到比 H 更新的提交。可以按请求要求的位点等待消费者，或合并尚未索引的日志尾部。若采用短时缺失策略，客户端应能区分这段等待和永久无结果。验收时可以在应用索引变更后、推进进度前中断，再检查重放是否幂等。对删除重建，还应重放一条旧代次的删除并确认新代次仍可搜到。
 
-**读侧反例：新索引已追平，旧查询仍可能漏掉最近邻。** SQLite WAL 中，读连接先读一次以固定快照 S。对查询点 0，A、B 在 S 中的距离分别为 0.1、0.2，真值为 A。另一连接把 A 更新为 0.9，并在同一事务更新只留当前版本的候选表。让新连接向旧查询提供完整候选流，顺序为 B 的版本 1、A 的版本 2。在 S 中逐条回表时只有 B 通过，A 旧版已经从这条候选流中消失。
+**SQLite 双连接模型：混用快照可能漏掉旧最近邻。** 读连接先固定快照 S，对查询点 0，A、B 的距离分别为 0.1、0.2，真值为 A。另一连接把 A 的距离更新为 0.9，并在同一事务更新只留当前版本的候选表。用最新连接的完整候选流在 S 回表，只有 B 通过，因为 A 旧版已经退出这条流。
 
-同一读连接在 S 内读候选表仍可见 A 旧版，在 S 内精扫源表也返回 A；结束读事务后，新快照才返回 B。这个双连接模型模拟了取候选与回表使用不同快照。若接口承诺 S 上的精确 TopK，须保证索引在读期间保留 S 可读的候选，或回退到 S 内精扫。只固定索引代次、只等最新位点追平，都无法独自保证这件事。 [脚本与输出](#sqlite-reproduction)
+对照组在同一读连接的 S 中取候选，再执行相同的版本校验，A、B 都通过，Top1 恢复为 A，与 S 内精扫一致。这个结果验证的是 SQLite 候选表的快照错配，真实 seekdb 索引路径仍待验证。若接口承诺 S 上的精确 TopK，应保留 S 可读的候选，或回退到 S 内精扫。固定索引代次还需要确认该代次能否提供 S 的版本。 [脚本与输出](#sqlite-reproduction)
 
 ### 3.5 引入新模型时怎样切换索引
 
