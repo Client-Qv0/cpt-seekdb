@@ -6,7 +6,7 @@
 
 ## 阅读摘要与证据边界
 
-全文围绕一条版本链展开：**源记录提交 → 查询可见 → 向量任务领取与写回 → 索引消费 → 查询固定快照**。数据库回答“哪个版本已经提交且可见”，向量检索回答“在哪个合格候选集合中按什么顺序取 TopK”，AI 列则要回答“派生向量、索引与源记录是否属于同一个版本”。
+写入侧从源记录提交、向量任务写回走到索引消费。读取侧先确定查询能看到的数据快照，再在与该快照相容的候选中取 TopK。一次查询可以在更新之前就已开始。
 
 三个贯穿全文的不变量是：
 
@@ -19,11 +19,11 @@
 | 标记 | 含义 | 报告中的位置 |
 | --- | --- | --- |
 | **加赛实测** | 在 MiniVectorDB 候选或最终提测材料中实际执行 | 1.2、1.4、2.3、2.5 |
-| **本地小实验（SQLite / Python）** | 用确定性事务交错或小规模反例验证机制模型，不等同于真实 seekdb 内核实验 | 2.3、3.3、3.4 |
+| **本地小实验（SQLite / Python）** | 用确定性事务交错或小规模反例验证机制模型 | 1.1、2.3、3.2、3.3、3.4 |
 | **外部资料** | 论文、官方文档或产品说明，用于解释通用机制 | 第 1–3 部分 |
-| **设计推演 / 教学样例** | 给出可验证的设计与反例，尚未在真实多模索引中完成 | 1.3、2.2、2.4、3.1、3.4、3.5 |
+| **设计推演 / 教学样例** | 给出可验证的设计与反例，尚未在真实多模索引中完成 | 1.3、2.2、2.4、3.1、3.2、3.4、3.5 |
 
-R1 和 Q7 是独立候选实验。R1 的候选实现不在最终提测版本中。Q7 的证据记录 commit `5228dbfd` 可能出现在历史图中，但该 commit 只增加验证记录，候选补丁也没有进入最终源码。SQLite 实验只验证事务条件、版本控制和确定性交错，不声称已经实现真实模型调度、Change Stream 或索引重建。
+加赛提交中的验证归档可以记录独立候选。某项优化的收益归属于当次实际运行的二进制和负载。
 
 ## 一、数据库如何确定哪些数据可见
 
@@ -33,7 +33,7 @@ R1 和 Q7 是独立候选实验。R1 的候选实现不在最终提测版本中�
 
 验证访问路径时，可以准备同一张商品表的两个过滤条件，一个只命中少数行，一个覆盖大部分行。用 `EXPLAIN` 看优化器选了什么，再用运行时 profile 核对实际路径、访问行数和耗时。估计与实际相差很大时，应检查统计信息和谓词相关性。比如雨具类目的库存分布可能与全表不同，用两个条件各自的平均比例相乘容易估错交集。 [CMU 15-445/645 查询优化讲义](https://15445.courses.cs.cmu.edu/fall2026/notes/15-optimization1.pdf) · [OceanSeek 运行时统计](https://docs.oceanbase.com/oceanseek/display_profile)
 
-在这个查询里，如果先把库存谓词推到扫描端，可以减少后续打分候选。假如只需要商品 ID 和距离，也可以先取必要的字段，最后再查商品详情。两种改写都要用原 SQL 的结果作对照。特别是把谓词移动到带 LIMIT 的算子两侧时，应检查候选的定义是否改变。即使两个执行计划都用了索引，它们读入的记录数、打分次数和输出集合也可能不同。
+同一快照上执行同一条精确 SQL，若排序和并列决胜规则已确定，两条访问路径可以有不同的读入行数、打分次数和中间候选集合，最终有序结果应相同。三行 SQLite 对照中，按「有货、距离升序、同距按 ID 升序」取第一条，强制走库存索引或距离索引都得到 ID 2。把 LIMIT 提到库存过滤之前才返回空集：全表最近的那条恰好缺货。 [访问路径对照脚本](#sqlite-reproduction)
 
 ### 1.2 写入、提交和恢复是不同的时点
 
@@ -111,11 +111,11 @@ L2 衡量欧氏距离，余弦相似度衡量方向的一致程度，内积同�
 
 ![全表先取两条会选中缺货的 A 和 B，在有货集合内取两条会返回 C 和 D](images/filtered-topk.png)
 
-精确扫描可以逐个计算合格候选的距离，用大小为 K 的堆保留最优结果。距离下界严格大于当前第 K 名才可跳过精算，等距还要按主键决胜。过滤后集合很小时可直接精扫。ANN 用有限搜索换速度，具体损失取决于索引省掉了哪一步。
+精确扫描可以逐个计算合格候选的距离，用大小为 K 的堆保留最优结果。堆满后，保守距离下界严格超过第 K 名即可剪枝；下界相等时，只有主键也注定落后才可跳过精算。过滤后集合很小时可直接精扫。ANN 用有限搜索换速度，具体损失取决于索引省掉了哪一步。
 
 - HNSW 先在较稀疏的上层图导航，再到底层搜索。增加搜索宽度通常会访问更多候选。 [HNSW 原论文](https://arxiv.org/abs/1603.09320)
 - IVF 先聚类分桶，再探测部分桶。若漏掉近邻所在的桶，末端重排也找不回来。后置过滤还可能耗尽候选预算。 [OceanSeek 向量索引](https://docs.oceanbase.com/oceanseek/vector-index-overview)
-- PQ 用子空间码本编号压缩向量，近似距离会改变候选顺序。用同一批候选分别做 PQ 打分和原向量重排，可以区分距离误差与漏召回。 [PQ 原论文](https://doi.org/10.1109/TPAMI.2010.57)
+- PQ 用子空间码本编号压缩向量。诊断时按同一度量和决胜规则比较三份 TopK：**合格全集用原向量精扫 → 固定候选集用原向量精排 → 同一候选集按 PQ 近似分排序**。前两份的差异可暴露真值近邻在召回时被遗漏，后两份的差异可暴露候选内部的打分误差。若最近邻 A 已被漏掉，后两种排序即使完全一致也找不回 A。 [PQ 原论文](https://doi.org/10.1109/TPAMI.2010.57)
 
 过滤时还要决定何时缩小候选。有少量合格记录，可先走普通索引再精扫。允许近似、且候选范围很大时，可以让索引遍历利用过滤条件，或分批扩搜后过滤。后一条路径应记录实际拿到多少合格候选与扩搜次数。若不同过滤条件都用相同预算，稀有条件可能先耗尽预算。比较前置和后置过滤，应对照同一个过滤后的精确真值。 [OceanSeek 向量索引过滤策略](https://docs.oceanbase.com/oceanseek/vector-index-hints)
 
@@ -444,6 +444,53 @@ def connection_cases(path):
         print("index_stub: id_only=[7]; version_checked=[]; after_refresh=[7]")
 
 
+def access_path_cases():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE item(id INTEGER PRIMARY KEY, stock INTEGER, distance INTEGER);
+            INSERT INTO item VALUES (1,0,1),(2,1,2),(3,1,2);
+            CREATE INDEX by_stock ON item(stock);
+            CREATE INDEX by_distance ON item(distance,id);
+        """)
+        for name in ("by_stock", "by_distance"):
+            sql = f"SELECT id FROM item INDEXED BY {name} WHERE stock=1 ORDER BY distance,id LIMIT 1"
+            assert any(name in row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql))
+            assert db.execute(sql).fetchall() == [(2,)]
+        wrong = db.execute("""SELECT id FROM
+            (SELECT id,stock FROM item ORDER BY distance,id LIMIT 1) WHERE stock=1""").fetchall()
+        assert wrong == []
+        print("exact_sql: by_stock=[2]; by_distance=[2]; limit_before_filter=[]")
+
+
+def reader_snapshot_case(path):
+    with closing(sqlite3.connect(path)) as reader, closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.executescript("""
+            CREATE TABLE source(id TEXT PRIMARY KEY, rev INTEGER, x REAL);
+            CREATE TABLE latest(id TEXT PRIMARY KEY, rev INTEGER, x REAL);
+            INSERT INTO source VALUES ('A',1,0.1),('B',1,0.2);
+            INSERT INTO latest SELECT * FROM source;
+        """)
+        scan = "SELECT id FROM source ORDER BY abs(x),id LIMIT 1"
+        all_candidates = "SELECT id,rev FROM latest ORDER BY abs(x),id"
+        reader.execute("BEGIN")
+        assert reader.execute(scan).fetchone() == ("A",)  # First read pins S.
+        with writer:
+            writer.execute("UPDATE source SET rev=2,x=0.9 WHERE id='A'")
+            writer.execute("UPDATE latest SET rev=2,x=0.9 WHERE id='A'")
+        assert writer.execute(scan).fetchone() == ("B",)
+        newer = writer.execute(all_candidates).fetchall()
+        assert newer == [("B",1), ("A",2)]
+        accepted = [key for key, revision in newer if reader.execute(
+            "SELECT 1 FROM source WHERE id=? AND rev=?", (key,revision)).fetchone()]
+        assert accepted == ["B"]                        # Every latest entry was checked.
+        assert reader.execute(all_candidates).fetchall() == [("A",1), ("B",1)]
+        assert reader.execute(scan).fetchone() == ("A",) # Snapshot scan recovers the true winner.
+        reader.rollback()
+        assert reader.execute(scan).fetchone() == ("B",)
+        print("reader_snapshot: exact_S=A; latest_top1=B; latest_checked_in_S=[B]; scan_S=A; fresh=B")
+
+
 def topk_cases():
     front, back = [(1, 40), (2, 10)], [(1, 20), (2, 30)]
     wrong = list(islice(merge(front, back, key=lambda row: row[0]), 1))
@@ -551,6 +598,8 @@ if __name__ == "__main__":
         topk_cases()
         index_cutover_cases(Path(folder) / "cutover_control.sqlite", guarded=False)
         index_cutover_cases(Path(folder) / "cutover_barrier.sqlite", guarded=True)
+        access_path_cases()
+        reader_snapshot_case(Path(folder) / "reader_snapshot.sqlite")
 ```
 
 本次运行输出如下。
@@ -576,6 +625,8 @@ cutover_reopen: barrier=False; active=new; cursor=3; value=v4
 cutover: barrier=True; read_H=2; seq3_before_route=SQLITE_BUSY; source_at_switch=v3; cursor=2; indexed=v3
 cutover_retry: seq3_after_route=committed
 cutover_reopen: barrier=True; active=new; cursor=3; value=v4
+exact_sql: by_stock=[2]; by_distance=[2]; limit_before_filter=[]
+reader_snapshot: exact_S=A; latest_top1=B; latest_checked_in_S=[B]; scan_S=A; fresh=B
 ```
 
 </details>
@@ -597,7 +648,9 @@ cutover_reopen: barrier=True; active=new; cursor=3; value=v4
 
 切换完成后，后续查询仍可能要求读到比 H 更新的提交。可以按请求要求的位点等待消费者，或合并尚未索引的日志尾部。若采用短时缺失策略，客户端应能区分这段等待和永久无结果。验收时可以在应用索引变更后、推进进度前中断，再检查重放是否幂等。对删除重建，还应重放一条旧代次的删除并确认新代次仍可搜到。
 
-已开始的查询应固定它所使用的索引代次与读取快照，旧索引要等这些查询结束再回收。这个读侧约束和写侧屏障各管一个窗口，测试时应分别暂停查询和源写入，避免把一次顺序执行误当成并发验证。
+**读侧反例：新索引已追平，旧查询仍可能漏掉最近邻。** SQLite WAL 中，读连接先读一次以固定快照 S。对查询点 0，A、B 在 S 中的距离分别为 0.1、0.2，真值为 A。另一连接把 A 更新为 0.9，并在同一事务更新只留当前版本的候选表。让新连接向旧查询提供完整候选流，顺序为 B 的版本 1、A 的版本 2。在 S 中逐条回表时只有 B 通过，A 旧版已经从这条候选流中消失。
+
+同一读连接在 S 内读候选表仍可见 A 旧版，在 S 内精扫源表也返回 A；结束读事务后，新快照才返回 B。这个双连接模型模拟了取候选与回表使用不同快照。若接口承诺 S 上的精确 TopK，须保证索引在读期间保留 S 可读的候选，或回退到 S 内精扫。只固定索引代次、只等最新位点追平，都无法独自保证这件事。 [脚本与输出](#sqlite-reproduction)
 
 ### 3.5 引入新模型时怎样切换索引
 
@@ -613,16 +666,10 @@ cutover_reopen: barrier=True; active=new; cursor=3; value=v4
 - **我原先容易用首轮收益判断一个优化是否有效。** Q7 的首轮是 3.40%，确认轮只有 1.60%，所以采用标准必须以相同真值、相同负载下的重复测量为准。
 - **我原先把图片写回成功当成马上可搜索。** 版本写回、索引追平和查询快照可见是三个时点，候选被旧版本占满时还必须继续取候选。
 
-另外两条判断来自正确性验证：
-
-- 并行扫描与串行结果相同，仍可能共同漏掉真值。必须另建独立参考，并检查末行、切片边界和并列主键。
-- 提交状态、候选集合和派生版本分别决定事务可见性、TopK 答案和异步 AI 列的可搜索性，性能数字只有放在这三层语义之后才可比较。
-
 ## 五、尚未验证的边界
 
-- R1 合并读是独立候选。换到其他写入顺序、checkpoint 布局或硬件后，收益和系统调用分布仍需重测。
-- Q7 只在本地 10,000×128、TopK-10 和半数为等值过滤的负载上测过。逐请求 P99、同批独立真值 Recall 和其他数据分布缺失。
-- 第 3 部分的 SQLite 脚本验证的是单库事务和确定性交错。真实模型延迟、跨存储提交、索引追平、崩溃恢复和多 worker 并发仍待接入真实系统实验。
+- R1、Q7 的性能结论限于各自负载和硬件，测量口径见对应小节。
+- SQLite 脚本验证单库事务与确定性交错。真实模型延迟、跨存储提交、索引追平、读快照兼容性及多 worker 恢复仍需目标环境验证。
 - 第 3.1、3.5 节的混合检索、回填和模型切换是设计与验收方案，不能视为已经在 seekdb 上完成实现。
 
 正文中的可复算入口集中在 [R1 逐对耗时](#r1-pairs)、[Q7 逐轮数据](#q7-pairs) 和 [SQLite 脚本与输出](#sqlite-reproduction)。没有原始记录的数值不用于证明最终提测版的收益。
