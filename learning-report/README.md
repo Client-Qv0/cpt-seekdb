@@ -41,6 +41,8 @@ WAL 要求相应日志先于数据页持久化。以 ARIES 为例，未提交的
 
 OceanBase 的 LSM 存储先写 MemTable，冻结后转储为有序 SSTable，再合并不同层的数据。以连续写入的设备遥测为例，批量转储节省零散写，查询可能需要读多份文件，合并也会重写数据。压测应同时看写入吞吐、实际磁盘字节和读延迟。 [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [LSM-Tree 原论文](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf)
 
+**OceanBase 集群实现。** 表的物理分区由 Tablet 存储，一个日志流可承载多个 Tablet 的重做日志。日志流主副本通过 Multi-Paxos 在副本间复制日志，多数派持久化确认后日志才算持久。这样可以从其他副本恢复已复制的日志，同时写入需要等待网络传输和副本确认。跨日志流的事务还要由协调者通过两阶段提交统一各参与方的提交结果。下表的 MiniVectorDB 实验观察的是单进程强杀后的本地恢复。 [OceanBase 开发者手册的日志流架构](https://oceanbase.github.io/oceanbase/architecture/#log-stream) · [OceanBase 复制层与事务层](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture)
+
 数据页上出现修改、提交记录达到约定的持久化点、客户端收到确认，是三个可分别中断的时点。对第一种情况，恢复还要根据提交状态决定保留什么。对第二种情况，数据页即使尚未落盘，也可能通过日志恢复。对第三种情况，客户端只有观察到通信结果。判断应用能否安全重试时，需要拿到该业务操作的可核对状态。
 
 **加赛实测**包含三个观察，归为两类实验：一次批量语句失败测试，以及两个时点的强杀对照。
@@ -55,7 +57,7 @@ OceanBase 的 LSM 存储先写 MemTable，冻结后转储为有序 SSTable，再
 
 ### 1.3 并发时，读到哪个版本由隔离规则决定
 
-假设商品原库存为 5。会话 A 将它改为 4，尚未提交。A 在事务内可以读到自己的修改。在读已提交语义下，会话 B 此时读到已提交的 5，A 提交后 B 的下一条查询可以读到 4。若 B 使用一个继续有效的旧快照，读取则仍以该快照的可见版本为准。MVCC 通过保留多个版本支持这种读取，写写冲突仍需要由锁或冲突检测处理。
+假设商品原库存为 5。会话 A 将它改为 4，尚未提交。A 在事务内可以读到自己的修改。在读已提交语义下，会话 B 此时读到已提交的 5，A 提交后 B 的下一条查询可以读到 4。若 B 使用一个继续有效的旧快照，读取则仍以该快照的可见版本为准。OceanBase 集群用租户内的全局时间戳服务 GTS 为读已提交的每条语句、可重复读的每个事务获取读版本，让跨分区读取采用统一的快照点。写写冲突仍需要由锁或冲突检测处理。 [OceanBase 隔离机制](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture)
 
 例如两个会话一起扣最后一件库存，如果都先读到 1，再各自把库存写成 0，就可能各自都认为扣减成功。改用 `UPDATE product SET stock = stock - 1 WHERE id = ? AND stock > 0`，并把「影响 1 行且事务提交成功」作为扣减成功的条件。冲突时应用还要处理事务失败或重试。这里的关键是让数据库在执行写入时检查条件，这也为后面异步向量的版本校验提供了思路。加赛原型是单客户端，这个两会话例子是对并发语义的推演。 [OceanBase 的 MVCC 与并发控制说明](https://docs.oceanbase.com/oceanbase-database/V4.2.1-data-concurrency-and-consistency-overview)
 
@@ -139,6 +141,8 @@ QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延�
 
 **设计推演。** 固定过滤条件与真值，以相同到达速率比较低、高两档搜索宽度，按常见和稀有条件分别记录 Recall、成功 QPS、超时率和 P99。应用还要查业务真值。例如团队 Agent 取当前周报模板，应先限定授权项目、按生效时间查版本。向量近邻的 Recall 再高，也不能代替这些检查。 [LongMemEval 的知识更新和时序评测](https://proceedings.iclr.cc/paper_files/paper/2025/hash/d813d324dbf0598bbdc9c8e79740ed01-Abstract-Conference.html)
 
+**OceanSeek V4.6.3 的复验入口。** HNSW 的会话变量 `ob_hnsw_ef_search` 控制图搜索的邻居数量，IVF 的 `ob_ivf_nprobes` 控制探测多少聚类中心。可以逐项改变搜索预算，并在同一过滤条件和快照上记录 Recall 与延迟。用执行计划或运行时统计确认走了目标索引。以 IVF 为例，即使写了 `APPROXIMATE`，查询距离函数与建索引时的度量不匹配也可能绕开索引。 [OceanSeek 的 HNSW 搜索参数](https://docs.oceanbase.com/oceanseek/V4.6.3-ob_hnsw_ef_search) · [OceanSeek 的 IVF 使用说明](https://docs.oceanbase.com/oceanseek/V4.6.3-ivf-index)
+
 对企业手册，可分别用精确料号、自然语言故障描述和受权限约束的查询测试全文、向量及融合三条路径。用人工分级标注算 nDCG@K，观察真正相关的页面排在多前面。这里的业务相关性和 ANN 对同一向量度量的近邻召回是两条测量轴。发现结果变差时，可以先查模型和度量，再查索引是否漏掉近邻。 [BEIR 检索评测论文](https://datasets-benchmarks-proceedings.neurips.cc/paper_files/paper/2021/hash/65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html)
 
 ### 2.5 开发中遇到的问题：向量内核通过单测，端到端收益没有复现
@@ -147,7 +151,7 @@ QPS 是单位时间内完成的查询数，P99 表示约 99% 的请求在该延�
 
 我们尝试让 AVX2 直接为 8 个候选生成位掩码并按置位收集结果。等阈值候选仍进入精算，40 组有序回包摘要与对照一致。相同的 10,000 行、128 维、1,000 条 TopK-10 本地负载中，查询中位降幅从首轮 **3.40%** 回落到确认轮 **1.60%**。确认轮未达到事先设定的 3%，因此弃用。归档可复算，完整复跑还需要本地候选补丁和驱动。累计耗时可算聚合 QPS，逐请求 P50/P99 和同批独立真值 Recall 缺测。 [Q7 实验归档](https://github.com/Client-Qv0/cpt-seekdb/blob/5228dbfd66aee4d9b8df57ce105fe193f08f3fab/validation/q7-survivor-mask-li-20261116/REPORT.md) · [逐轮计时与复算口径](#q7-pairs)
 
-第一次达标只说明那一轮的耗时下降。确认轮之后，采用标准仍以实际请求的重复测量为准。定位慢查询时，可以用相同输入看实际过滤路径、候选数量和索引搜索阶段，再重新测完整请求。并行线程的累计时间和重叠阶段的统计可用于定位，端到端时间要单独计时。 [OceanSeek 向量查询的执行统计](https://docs.oceanbase.com/oceanseek/V4.6.3-display_profile)
+第一次达标只说明那一轮的耗时下降。确认轮之后，采用标准仍以实际请求的重复测量为准。用 OceanSeek 的 `MONITOR` 提示和 `DBMS_XPROFILE.DISPLAY_PROFILE()` 可查看实际过滤路径、切换原因、候选数量和各阶段耗时。并行线程的累计时间和重叠阶段的统计可用于定位，端到端时间要单独计时。 [OceanSeek 向量查询的执行统计](https://docs.oceanbase.com/oceanseek/V4.6.3-display_profile)
 
 <a id="q7-pairs"></a>
 
@@ -221,7 +225,9 @@ candidate-confirm,20,3181,52380706,60216405,51913905,60384104,51991407,58125804,
 
 ### 3.1 从商品图片到混合检索
 
-**外部资料。** 图文路用兼容的文本与图片编码器生成向量，再按相似度召回。全文路按标题和描述中的词召回。倒数排名融合（RRF）对每路第 r 名加 `1/(c+r)`，只对入选的候选计分。OceanSeek 文档给出从图片 URL 生成向量、以文搜图，以及异步或手动刷新模式的示例。 [OceanSeek 图片语义索引](https://docs.oceanbase.com/oceanseek/V4.6.3-semantic-search) · [pyseekdb 的 RRF 示例](https://github.com/oceanbase/pyseekdb/blob/develop/docs/guide/dql.md#53-hybrid-search)
+**外部资料。** 图文路用兼容的文本与图片编码器生成向量，再按相似度召回。全文路按标题和描述中的词召回。倒数排名融合（RRF）对每路第 r 名加 `1/(c+r)`，只对入选的候选计分。OceanSeek V4.6.3 的实验性图片语义索引用 `VARCHAR` 保存图片 URL，可自动生成向量并以文搜图。图片索引支持异步或手动刷新。 [OceanSeek 图片语义索引](https://docs.oceanbase.com/oceanseek/V4.6.3-semantic-search) · [pyseekdb 的 RRF 示例](https://github.com/oceanbase/pyseekdb/blob/develop/docs/guide/dql.md#53-hybrid-search)
+
+seekdb 把库存等关系字段、商品描述和向量放在同一引擎内，支持在一条 SQL 中组合标量条件、全文与向量检索。对本例，应用可以少维护一套跨库复制和拼接结果的流程。使用融合时，仍需明确每路过滤条件、候选数量和打分方式。 [seekdb 混合检索概述](https://docs.seekdb.ai/seekdb/seekdb-overview/)
 
 **教学样例。** 查询「雨天通勤背包」，只看有货商品。缺货 X 在图文向量路和全文路均排第一。固定全量顺序分别为 `X、A、B、C` 和 `X、C、B、A`，每路取两条，等权 RRF 设 `c=60`。下表为手算结果，另需在真实产品上核对两路候选、融合结果和刷新时序。
 
@@ -264,7 +270,9 @@ B 可以在图片索引刷新前靠全文路返回，也可能在刷新后因相
 
 图中 v2 已写回，此时仅检查向量为空也会拒绝 v1。第 3.3 节检验版本条件的那组让 v2 已提交、向量仍为空。弱条件误写 1 行，完整版本条件更新 0 行。
 
-**外部资料。** seekdb 决赛分支说明中的 Change Stream 从日志获取变更，由增量与快照索引共同服务检索。这里的任务表处理更早一步，确认外部模型返回的向量属于当前图片。 [seekdb 异步索引说明](https://github.com/oceanbase/seekdb/blob/30a2eac120eb1cbd72fcde64eea02b088cac8e71/README.md#why-seekdb-for-agents)
+**seekdb 的索引维护。** v1.3.0 发布说明中，Change Stream 从提交日志组装事务变更，分派器按行键路由，同键串行、不同键可并行。决赛分支的 README 描述了查询同时访问增量 HNSW 与快照索引。异步模式让主表写入与索引维护分开，代价是提交后可能要等索引追平。本节任务表处理更早一步，确认外部模型返回的向量属于当前图片。 [seekdb v1.3.0 异步索引发布说明](https://github.com/oceanbase/seekdb/releases/tag/v1.3.0) · [决赛分支的两级 HNSW 说明](https://github.com/oceanbase/seekdb/blob/30a2eac120eb1cbd72fcde64eea02b088cac8e71/README.md#why-seekdb-for-agents)
+
+产品复验可用 pyseekdb 的 `Collection.refresh_index()` 建立显式刷新后对照。测自然追平时间时，沿用 §3.1 的向量探针观察后台刷新，单独记录写回与索引命中的间隔。 [seekdb SDK 刷新说明](https://docs.seekdb.ai/seekdb/changelog/)
 
 ### 3.3 用事务模型检验版本校验、乱序与重试
 
@@ -662,6 +670,8 @@ reader_snapshot: exact_S=A; latest_checked_in_S=[B]; same_checked_in_S=[A,B]; sa
 **设计推演。** 任务领取时原子记录租约和递增的尝试号，续租和写回均核对尝试号和有效期。成功则将结果和 `done` 一起提交，确认过期的任务置为 `stale`，永久失败或超过重试上限的任务置为 `failed`。暂时失败按退避时间再领取，worker 失联时等租约到期重领。确认丢失可按终态去重，模型调用本身仍可能重复。当前模型验证的是发布时发现过期，若要节省旧任务的模型调用，还应在领取后、调用前检查。
 
 新索引从一致快照和对应日志位置 `S` 起步，持久记录连续应用到的位点 `W`。切换时与源写入短暂串行，打开屏障后重新读取提交头 `H`，追到 `H` 后发布新路由和进度。尾部过长则释放屏障继续追赶。切换后由新索引消费者从持久位置续读。实际索引和进度分处两套存储时，应先让索引变更落盘，再推进进度，重放须幂等。删除事件还要带记录代次，避免旧删除误伤重建后的记录。 [PostgreSQL 导出快照与逻辑变更流](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html#LOGICALDECODING-EXPLANATION-EXPORTED-SNAPSHOTS)
+
+决赛分支源码也区分两种恢复位置。Change Stream 分派器恢复时加载已持久化的应用进度 `applied_scn`，读取器结合持久化的 `min_dep_lsn` 与日志可读区间选择扫描起点。前者回答变更已应用到哪里，后者回答日志从哪里继续读。按 OceanSeek V4.6.3 文档，全量重建期间仍可使用旧索引，新索引构建成功后接管，构建失败时继续使用旧索引。下方用 SQLite 模型复验报告里的切换屏障。 [分派器恢复进度](https://github.com/oceanbase/seekdb/blob/30a2eac120eb1cbd72fcde64eea02b088cac8e71/src/observer/change_stream/ob_change_stream_dispatcher.cpp#L91-L124) · [读取器恢复位置](https://github.com/oceanbase/seekdb/blob/30a2eac120eb1cbd72fcde64eea02b088cac8e71/src/observer/change_stream/ob_change_stream_fetcher.cpp#L119-L157) · [OceanSeek 索引运维说明](https://docs.oceanbase.com/oceanseek/V4.6.3-vector-index-monitor-and-maintain)
 
 **SQLite 小实验。** 新索引检查到 `W=1` 后，源连接提交序号 2（v3）。切换连接读到 `H=2` 后暂停，路由仍为旧索引。此时让第二个、零等待的写连接尝试提交序号 3（v4）。
 
