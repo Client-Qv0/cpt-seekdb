@@ -29,7 +29,7 @@
 
 WAL 要求相应日志先于数据页持久化。以 ARIES 为例，未提交的脏页可以落盘，已提交的修改也可能还在日志里。恢复时先分析，再重做缺失的修改，最后撤销未完成事务，补偿日志让撤销本身可以重做。检查点帮助分析，重做的起点仍可能早于检查点。 [ARIES 原论文](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf)
 
-OceanBase 的 LSM 存储先写 MemTable，冻结后转储为有序 SSTable，再合并不同层的数据。以连续写入的设备遥测为例，批量转储节省零散写，查询可能需要读多份文件，合并也会重写数据。压测应同时看写入吞吐、实际磁盘字节和读延迟。 [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [LSM-Tree 原论文](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf)
+OceanBase 的 LSM 存储先写 MemTable，冻结后转储为有序 SSTable，再合并不同层的数据。以连续写入的设备遥测为例，批量转储节省零散写，查询可能需要读多份文件，合并也会重写数据。压测应同时看写入吞吐、实际磁盘字节和读延迟。高峰期可对照合并错峰前后的写入 P99 和转储积压，并观测副本确认耗时，区分后台 I/O 争用与复制等待。 [OceanBase 存储架构](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture) · [LSM-Tree 原论文](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf)
 
 **OceanBase 集群。** 一个日志流可承载多个 Tablet 的重做日志。Multi-Paxos 负责同一日志流的多数派持久化，跨日志流事务用两阶段提交使参与方达成统一结果。下表观察的是 MiniVectorDB 的单进程恢复。 [OceanBase 日志流架构](https://oceanbase.github.io/oceanbase/architecture/#log-stream) · [OceanBase 复制层与事务层](https://docs.oceanbase.com/oceanbase-database/oceanbase-architecture)
 
@@ -227,7 +227,7 @@ B 的新向量进入索引后，应按新图与查询的相似度重新排序。
 | 向量索引命中新版 B | 用已确认能命中新版 B 且无并列的固定查询探测，核对执行路径、索引命中条目的 ID、图片版本与首次命中时间。轮询时记录上次未命中的时间 | 确认新版可通过向量索引检出。原业务查询的排名另测 |
 | 原业务查询的排名 | 在同一读快照中记录两路候选和融合排名 | 确认用户实际看到的结果。要区分索引和融合的影响，需对照两路候选及其名次 |
 
-B 可能在图片刷新前靠全文路返回，也可能刷新后掉出向量 Top2。预生成向量可验证检索和融合，生成时间另测。pyseekdb 可用 `Collection.refresh_index()` 作强制刷新后的对照，自然追平则用探针观测。 [seekdb SDK 刷新说明](https://docs.seekdb.ai/seekdb/changelog/)
+B 可能在图片刷新前靠全文路返回，也可能刷新后掉出向量 Top2。预生成向量可验证检索和融合，生成时间另测。pyseekdb 可用 `Collection.refresh_index()` 作强制刷新后的对照，自然追平则用探针观测。异步维护让应用可按需要等待刷新。批量导入可比较逐次和按批刷新，记录写入吞吐、提交到新版可检索的 P99 和超时率。 [seekdb SDK 刷新说明](https://docs.seekdb.ai/seekdb/changelog/)
 
 这里有两个独立的数量：每路允许送进融合的候选数，以及最终展示给用户的结果数。只增加最终展示数，无法把已经被各路 Top2 丢掉的 B 找回来。如果融合结果用于生成回答，还应返回命中商品及图片版本，方便追溯依据。
 
