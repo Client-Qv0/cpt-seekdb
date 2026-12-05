@@ -6852,10 +6852,20 @@ int ObLogPlan::allocate_select_into_as_top(ObLogicalOperator *&old_top)
   } else {
     ObSelectIntoItem *into_item = stmt->get_select_into();
     ObSEArray<ObRawExpr*, 4> select_exprs;
+    ObSEArray<ObString, 16> copy_header_names;
     if (OB_ISNULL(into_item)) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(stmt->get_select_exprs(select_exprs))) {
     } else if (OB_FAIL(select_into->get_select_exprs().assign(select_exprs))) {
+    }
+    if (OB_SUCC(ret) && into_item->is_copy_ && into_item->write_header_
+        && into_item->copy_header_names_.count() != select_exprs.count()) {
+      for (int64_t i = 0; OB_SUCC(ret) && i < select_exprs.count(); ++i) {
+        if (OB_FAIL(copy_header_names.push_back(
+                select_exprs.at(i)->get_alias_column_name()))) {
+          LOG_WARN("failed to collect COPY output header", K(ret), K(i));
+        }
+      }
     }
     if (OB_SUCC(ret)) {
       select_into->set_into_type(into_item->into_type_);
@@ -6871,9 +6881,11 @@ int ObLogPlan::allocate_select_into_as_top(ObLogicalOperator *&old_top)
       select_into->set_escaped_cht(into_item->escaped_cht_);
       select_into->set_cs_type(into_item->cs_type_);
       select_into->set_external_properties(into_item->external_properties_);
-      if (OB_FAIL(select_into->set_copy_options(into_item->is_copy_, into_item->write_header_,
-                                                into_item->copy_nullstr_,
-                                                into_item->copy_header_names_))) {
+      const ObIArray<ObString> &header_names = copy_header_names.empty()
+          ? into_item->copy_header_names_ : copy_header_names;
+      if (OB_FAIL(select_into->set_copy_options(
+              into_item->is_copy_, into_item->write_header_,
+              into_item->copy_nullstr_, header_names))) {
         LOG_WARN("failed to set COPY options", K(ret));
       } else {
         select_into->set_child(ObLogicalOperator::first_child, old_top);
