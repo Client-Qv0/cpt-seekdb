@@ -535,14 +535,26 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
       if (!session_info_->is_ai_column_internal_dml()
           && table_schema->get_ai_column_schema_count() > 0) {
         ObArray<uint64_t> rowkey_ids;
-        if (OB_FAIL(table_schema->get_rowkey_info().get_column_ids(rowkey_ids))) {
+        ObSEArray<ObAssignment, 8> effective_assignments;
+        for (int64_t j = 0; OB_SUCC(ret) && j < assigns.at(i).assignments_.count(); ++j) {
+          const ObAssignment &assignment = assigns.at(i).assignments_.at(j);
+          const ObRawExpr *value = assignment.expr_;
+          if (OB_NOT_NULL(value) && T_FUN_COLUMN_CONV == value->get_expr_type()) {
+            value = value->get_param_expr(4);
+          }
+          if (!ObRawExprUtils::is_same_column_ref(assignment.column_expr_, value)
+              && OB_FAIL(effective_assignments.push_back(assignment))) {
+            LOG_WARN("failed to collect AI dependency assignment", K(ret), K(j));
+          }
+        }
+        if (OB_SUCC(ret) && OB_FAIL(table_schema->get_rowkey_info().get_column_ids(rowkey_ids))) {
           LOG_WARN("failed to get rowkey columns for AI assignment", K(ret),
                    KPC(table_schema));
         }
         for (int64_t j = 0; OB_SUCC(ret) && !ai_rowkey_assigned
                 && j < rowkey_ids.count(); ++j) {
           if (OB_FAIL(ObResolverUtils::check_whether_assigned(
-                  stmt, assigns.at(i).assignments_, table_item->table_id_,
+                  stmt, effective_assignments, table_item->table_id_,
                   rowkey_ids.at(j), ai_rowkey_assigned))) {
             LOG_WARN("failed to check AI rowkey assignment", K(ret), K(j));
           }
@@ -563,7 +575,7 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
             if (OB_ISNULL(dependency)) {
               ret = OB_SCHEMA_ERROR;
             } else if (OB_FAIL(ObResolverUtils::check_whether_assigned(
-                           stmt, assigns.at(i).assignments_, table_item->table_id_,
+                           stmt, effective_assignments, table_item->table_id_,
                            dependency_id, affected))) {
               LOG_WARN("failed to check AI dependency assignment", K(ret), K(dependency_id));
             } else if (!affected && OB_FAIL(check_need_assignment(
