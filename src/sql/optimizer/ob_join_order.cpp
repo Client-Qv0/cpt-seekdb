@@ -8780,7 +8780,32 @@ int ObJoinOrder::generate_normal_base_table_paths()
   PathHelper helper;
   helper.is_inner_path_ = false;
   helper.table_opt_info_ = &table_opt_info_;
-  if (OB_FAIL(ObOptimizerUtil::classify_subquery_exprs(restrict_info_set_,
+  ObDMLStmt *mutable_stmt = NULL;
+  ObRawExpr *vector_expr = NULL;
+  ObRawExpr *is_not_null_expr = NULL;
+  if (OB_ISNULL(get_plan()) || OB_ISNULL(get_plan()->get_stmt())) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (FALSE_IT(mutable_stmt = const_cast<ObDMLStmt *>(get_plan()->get_stmt()))) {
+  } else if (mutable_stmt->has_vec_approx()
+             && table_meta_info_.table_row_count_ > 0
+             && table_meta_info_.table_row_count_ <= ObVecIdxExtraInfo::MAX_HNSW_BRUTE_FORCE_SIZE
+             && OB_NOT_NULL(vector_expr = mutable_stmt->get_first_vector_expr())
+             && vector_expr->get_param_count() > 0
+             && vector_expr->get_param_expr(0)->is_column_ref_expr()
+             && table_id_ == static_cast<ObColumnRefRawExpr *>(
+                              vector_expr->get_param_expr(0))->get_table_id()) {
+    if (OB_FAIL(ObRawExprUtils::build_is_not_null_expr(
+                  get_plan()->get_optimizer_context().get_expr_factory(),
+                  vector_expr->get_param_expr(0),
+                  true,
+                  is_not_null_expr))) {
+    } else if (OB_FAIL(restrict_info_set_.push_back(is_not_null_expr))) {
+    } else {
+      mutable_stmt->set_has_vec_approx(false);
+    }
+  }
+  if (OB_FAIL(ret)) {
+  } else if (OB_FAIL(ObOptimizerUtil::classify_subquery_exprs(restrict_info_set_,
                                                        helper.subquery_exprs_,
                                                        helper.filters_,
                                                        false /* with_onetime */ ))) {
@@ -8798,11 +8823,12 @@ int ObJoinOrder::generate_base_table_paths(PathHelper &helper)
   ObIndexInfoCache index_info_cache;
   if (!helper.is_inner_path_ &&
       OB_FAIL(compute_base_table_property(table_id, ref_table_id))) {
-  } else if (OB_FAIL(create_access_paths(table_id,
-                                         ref_table_id,
-                                         helper,
-                                         access_paths,
-                                         index_info_cache))) {
+  }
+  if (OB_SUCC(ret) && OB_FAIL(create_access_paths(table_id,
+                                                  ref_table_id,
+                                                  helper,
+                                                  access_paths,
+                                                  index_info_cache))) {
   } else if (OB_FAIL(estimate_size_for_base_table(helper, access_paths))) {
   } else if (OB_FAIL(pruning_unstable_access_path(table_id,
                                                   ref_table_id,
